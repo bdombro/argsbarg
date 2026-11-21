@@ -145,6 +145,7 @@ The package also ships two authoring skills. `argsbarg-bootstrap` creates a new 
 - [Zod schemas](docs/schemas.md)
 - [REST](docs/http-server.md)
 - [MCP](docs/mcp.md)
+- [Security](docs/security.md)
 - [Server logging](docs/logging.md)
 - [Use cases](docs/use-cases/README.md)
 - [Development](docs/developing.md)

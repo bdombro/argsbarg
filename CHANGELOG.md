@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - **Development:** add an opt-in, repo-only stdio smoke test for the built MCP Tasks fallback, progress, and completion behavior.
+- **Docs:** add the v9 security guide covering local and hosted MCP, durable Tasks, and app-owned access policy.
 
 ## [9.3.0] - 2026-11-21
 
