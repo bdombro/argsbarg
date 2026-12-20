@@ -11,13 +11,10 @@ import {
   deny,
   type Locals,
   type McpHttpMiddleware,
-  type McpTask,
-  McpTaskNotFoundError,
   method,
   route,
   tool,
 } from "argsbarg";
-import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { echoCommand } from "./commands/echo/command.ts";
@@ -46,27 +43,13 @@ const WorkspaceOutput = z.strictObject({ id: z.string(), name: z.string() });
 const db = AppDb.openDb();
 /** Optional app-owned credential that protects every MCP entry point when configured. */
 const mcpToken = process.env.EXAMPLE_AGENT_PLUGIN_TOKEN;
-/** App-owned task snapshots keyed by ID and verified caller. */
-const taskStore = new Map<string, { readonly owner: string; task: McpTask }>();
+/** Public URI used in both discovery and the echo tool description. */
+const guideUri = "agent-plugin://guide";
 
 /** Returns a workspace or emits the stable domain error. */
 function requireWorkspace<T>(value: T | undefined, id: string): T {
   if (value !== undefined) return value;
   throw new AppError(`Workspace not found: ${id}`, { code: "WORKSPACE_NOT_FOUND", httpStatus: 404 });
-}
-
-/** Returns an app-owned task after checking caller ownership. */
-function requireTask(
-  /** Task identifier supplied by the MCP client. */
-  taskId: string,
-  /** Verified caller label retained in MCP locals. */
-  caller: string,
-): { readonly owner: string; task: McpTask } {
-  const record = taskStore.get(taskId);
-  if (record === undefined || record.owner !== caller) {
-    throw new McpTaskNotFoundError();
-  }
-  return record;
 }
 
 /** Establishes an HTTP caller before MCP discovery or tool dispatch. */
@@ -198,6 +181,13 @@ export const app = argsbarg({
   },
   key: createIdentity.key,
   mcp: {
+    instructions: `Read ${guideUri} for examples of what the echo and workspace tools return.`,
+    resources: [{
+      uri: guideUri,
+      name: "Agent plugin guide",
+      mimeType: "text/plain",
+      text: "Use echo to repeat one message. Use workspaces to list the saved workspaces.",
+    }],
     guard: (ctx) => {
       if (mcpToken === undefined) return allow();
       if (ctx.source === "http") {
@@ -220,7 +210,7 @@ export const app = argsbarg({
     tools: [
       tool<Locals>()({
         name: "echo",
-        description: "Echo a message.",
+        description: `Echo a message. Read ${guideUri} for usage examples.`,
         inputSchema: EchoInput,
         handler: ({ inputs }) => inputs.message,
       }),
@@ -243,69 +233,7 @@ export const app = argsbarg({
         inputSchema: z.strictObject({}),
         handler: () => ({ workspaces: db.workspaces.list() }),
       }),
-      tool<Locals>()({
-        name: "taskProbe",
-        description: "Demonstrate an app-owned MCP task.",
-        inputSchema: z.strictObject({ label: z.string() }),
-        handler: ({ inputs, locals, mcp }) => {
-          if (!mcp.tasks.available) return { label: inputs.label, mode: "inline" };
-          const taskId = randomUUID();
-          const createdAt = new Date().toISOString();
-          taskStore.set(taskId, {
-            owner: locals.caller ?? "anonymous",
-            task: {
-              taskId,
-              status: "working",
-              statusMessage: "Queued by the plugin",
-              createdAt,
-              lastUpdatedAt: createdAt,
-              ttlMs: 60_000,
-              pollIntervalMs: 100,
-            },
-          });
-          const timer = setTimeout(() => {
-            const record = taskStore.get(taskId);
-            if (record === undefined || record.task.status !== "working") return;
-            record.task = {
-              ...record.task,
-              status: "completed",
-              statusMessage: "Completed by the plugin",
-              lastUpdatedAt: new Date().toISOString(),
-              result: {
-                resultType: "complete",
-                content: [{ type: "text", text: `completed ${inputs.label}` }],
-                isError: false,
-                structuredContent: { label: inputs.label },
-              },
-            };
-          }, 25);
-          timer.unref();
-          const task = taskStore.get(taskId)?.task;
-          if (task === undefined) throw new Error("Task disappeared before publication");
-          return mcp.tasks.reference(task);
-        },
-      }),
     ],
-    tasks: {
-      get: ({ taskId, locals }) => requireTask(taskId, locals.caller ?? "anonymous").task,
-      update: ({ taskId, locals }) => {
-        const task = requireTask(taskId, locals.caller ?? "anonymous").task;
-        if (task.status !== "input_required") {
-          throw new AppError("Task is not waiting for input", { code: "TASK_INPUT_NOT_REQUIRED" });
-        }
-      },
-      cancel: ({ taskId, locals }) => {
-        const record = requireTask(taskId, locals.caller ?? "anonymous");
-        if (record.task.status === "working" || record.task.status === "input_required") {
-          record.task = {
-            ...record.task,
-            status: "cancelled",
-            statusMessage: "Cancelled by caller",
-            lastUpdatedAt: new Date().toISOString(),
-          };
-        }
-      },
-    },
   },
   version,
 });

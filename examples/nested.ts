@@ -12,7 +12,8 @@ import pkg from "../package.json" with { type: "json" };
 import { FallbackMode, OptionKind, command, argsbarg, tool } from "../src/index.ts";
 import { z } from "zod";
 
-const statApp = argsbarg({
+/** Ordinary CLI group for file metadata commands. */
+const statGroup = command({
   commands: [
     command({
       key: "owner",
@@ -61,15 +62,13 @@ const statApp = argsbarg({
     }),
   ],
   description: "File metadata.",
-  key: "nested-stat.ts",
-  version: pkg.version,
+  key: "stat",
 });
 
+/** Standalone command tree with independent MCP declarations. */
 const app = argsbarg({
-  children: {
-    stat: { app: statApp, expose: ["cli"] },
-  },
   commands: [
+    statGroup,
     command({
       key: "read",
       description: "Print the first line of each file.",

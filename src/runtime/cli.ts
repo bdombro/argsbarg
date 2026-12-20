@@ -46,6 +46,7 @@ import { LogEmitter } from "../log/emitter.ts";
 import { createMcpHttpMount } from "../mcp/http.ts";
 import { createMcpCliCalls, type McpCliCallInput, type McpCliCalls } from "../mcp/mirror.ts";
 import { createMcpRegistry, type McpRegistry } from "../mcp/registry.ts";
+import { createMcpResources, type McpResources } from "../mcp/resources.ts";
 import { serveMcpStdio } from "../mcp/stdio.ts";
 import {
   createMcpTaskRuntime,
@@ -54,16 +55,6 @@ import {
 import { type HttpMount, startHttpListener } from "../server/listener.ts";
 import { resolveHttpServeConfig, type ServeOverrides } from "../server/overrides.ts";
 import { assertBuiltinAllowed, type Capabilities, resolveCapabilities } from "./capabilities.ts";
-import {
-  assertNoChildCollisions,
-  type ChildCollisionFact,
-  type ChildMcpTaskSnapshot,
-  type ChildSnapshot,
-  childCliSnapshotForPath,
-  composeChildCliCommands,
-  composeChildren,
-  scopeChildInvocation,
-} from "./children.ts";
 import { cliHelpRender } from "./help.ts";
 import {
   buildBoundInvokeHookContext,
@@ -114,12 +105,10 @@ interface PreparedDispatch {
 interface CliCatalogEntry {
   /** D2 declaration containing the one synthesized schema and empty CLI plan. */
   readonly declaration: BoundDeclaration<z.ZodType, unknown, Locals>;
-  /** Child or parent lifecycle hooks owned by this exact declaration. */
+  /** Lifecycle hooks configured by the owning app. */
   readonly hooks?: import("../core/types.ts").AppHooks;
-  /** Child or parent reporter owned by this exact declaration. */
+  /** Error reporter configured by the owning app. */
   readonly errorReporter?: AppSpec["errorReporter"];
-  /** Mounted child credential scope, or `undefined` for the parent declaration. */
-  readonly source?: import("./children.ts").ChildSourceScope;
 }
 
 /** Parsed D35 relay flags shared by all generated CLI calls. */
@@ -134,119 +123,21 @@ interface CliMirrorArguments {
   readonly positionals: readonly string[];
 }
 
-/** Builds the one flat runtime program while leaving the author's parent spec unchanged. */
-function composeRuntimeProgram(program: AppSpec, children: ChildSnapshot): AppSpec {
-  assertNoParentChildCollisions(program, children);
-  const childCommands = composeChildCliCommands(children);
-  if (childCommands.length > 0 && !hasSubcommands(program)) {
-    throw new TypeError("Child CLI mounts require a grouped parent CLI root");
-  }
-  const httpConfigured = program.http !== undefined || children.surfaces.includes("http");
-  const rpcConfigured = program.jsonRpc !== undefined || children.surfaces.includes("jsonRpc");
-  const mcpConfigured = program.mcp !== undefined || children.surfaces.includes("mcp");
+/** Captures the declaration arrays used by the standalone runtime. */
+function snapshotRuntimeProgram(
+  /** App spec accepted at construction. */
+  program: AppSpec,
+): AppSpec {
+  const { http, jsonRpc, mcp } = program;
   return Object.freeze({
     ...program,
-    ...(hasSubcommands(program)
-      ? { commands: Object.freeze([...program.commands, ...childCommands]) }
-      : {}),
-    ...(httpConfigured
-      ? {
-          http: Object.freeze({
-            ...(program.http ?? {}),
-            routes: Object.freeze([
-              ...(program.http?.routes ?? []),
-              ...children.http.map((entry) => entry.route),
-            ]),
-          }),
-        }
-      : {}),
-    ...(rpcConfigured
-      ? {
-          jsonRpc: Object.freeze({
-            ...(program.jsonRpc ?? {}),
-            methods: Object.freeze([
-              ...(program.jsonRpc?.methods ?? []),
-              ...children.jsonRpc.map((entry) => entry.method),
-            ]),
-          }),
-        }
-      : {}),
-    ...(mcpConfigured
-      ? {
-          mcp: Object.freeze({
-            ...(program.mcp ?? {}),
-            tools: Object.freeze([
-              ...(program.mcp?.tools ?? []),
-              ...children.mcp.map((entry) => entry.tool),
-            ]),
-          }),
-        }
-      : {}),
+    ...(hasSubcommands(program) ? { commands: Object.freeze([...program.commands]) } : {}),
+    ...(http === undefined ? {} : { http: Object.freeze({ ...http, routes: Object.freeze([...http.routes]) }) }),
+    ...(jsonRpc === undefined
+      ? {}
+      : { jsonRpc: Object.freeze({ ...jsonRpc, methods: Object.freeze([...jsonRpc.methods]) }) }),
+    ...(mcp === undefined ? {} : { mcp: Object.freeze({ ...mcp, tools: Object.freeze([...mcp.tools]) }) }),
   }) as AppSpec;
-}
-
-/** Rejects parent/child identity conflicts before any native catalog can resolve by order. */
-function assertNoParentChildCollisions(program: AppSpec, children: ChildSnapshot): void {
-  const parentFacts: ChildCollisionFact[] = [];
-  const visit = (node: Command, path: readonly string[], enabled: boolean): void => {
-    const nodeEnabled = enabled && node.cli?.enabled !== false;
-    if (nodeEnabled) {
-      const identity = [...path, node.key].join(" ");
-      if (identity.length > 0) {
-        parentFacts.push({ kind: "cli", identity, ownerPath: `parent.cli:${identity}` });
-      }
-    }
-    if (hasSubcommands(node) && nodeEnabled) {
-      for (const child of node.commands) visit(child, [...path, node.key], nodeEnabled);
-    }
-  };
-  if (hasSubcommands(program)) {
-    for (const child of program.commands) visit(child, [], true);
-  }
-  for (const key of reservedCliCollisionKeys(program, children)) {
-    parentFacts.push({ kind: "cli", identity: key, ownerPath: `framework.cli:${key}` });
-  }
-  for (const route of program.http?.routes ?? []) {
-    parentFacts.push({
-      kind: "httpOperation",
-      identity: route.id,
-      ownerPath: `parent.http:${route.id}`,
-    });
-    parentFacts.push({
-      kind: "httpRoute",
-      identity: `${route.method} ${route.path}`,
-      ownerPath: `parent.http:${route.id}`,
-      method: route.method,
-      routeSegments: Object.freeze(route.path.split("/").filter(Boolean)),
-    });
-  }
-  for (const method of program.jsonRpc?.methods ?? []) {
-    parentFacts.push({
-      kind: "rpc",
-      identity: method.name,
-      ownerPath: `parent.rpc:${method.name}`,
-    });
-  }
-  for (const tool of program.mcp?.tools ?? []) {
-    parentFacts.push({
-      kind: "mcp",
-      identity: tool.name,
-      ownerPath: `parent.mcp:${tool.name}`,
-    });
-  }
-  for (const child of children.collisions) {
-    for (const parent of parentFacts) assertNoChildCollisions([child, parent]);
-  }
-}
-
-/** Names reserved by built-ins or generated mirrors at the parent CLI root. */
-function reservedCliCollisionKeys(program: AppSpec, children: ChildSnapshot): readonly string[] {
-  const keys = ["serve", "version"];
-  if (program.completion?.enabled !== false) keys.push("completion");
-  if (program.http !== undefined || children.surfaces.includes("http")) keys.push("api", "http");
-  if (program.jsonRpc !== undefined || children.surfaces.includes("jsonRpc")) keys.push("rpc");
-  if (program.mcp !== undefined || children.surfaces.includes("mcp")) keys.push("mcp");
-  return keys;
 }
 
 /**
@@ -284,8 +175,6 @@ export class App {
   readonly caps: Capabilities;
   /** One composed authoring snapshot used by CLI parsing and discovery. */
   private readonly runtimeProgram: AppSpec;
-  /** Immutable child declarations composed once during construction. */
-  private readonly childSnapshot: ChildSnapshot;
   private readonly parseRootMerged: CommandGroup;
   private readonly presentationRoot: CommandGroup;
   /** Immutable CLI declaration identity keyed by the parser's joined path. */
@@ -300,17 +189,23 @@ export class App {
   private readonly rpcMirror?: JsonRpcMirrorEntries<Locals>;
   /** Retained MCP 2026 registry used by stdio, HTTP, and generated calls. */
   private readonly mcpRegistry?: McpRegistry<Locals>;
+  /** Immutable text guide snapshot shared by both MCP read operations. */
+  private readonly mcpResources?: McpResources;
   /** Optional app-owned MCP Tasks provider runtime. */
   private readonly mcpTasks?: McpTaskRuntime;
   /** Exactly one local/relay MCP call registration pair. */
   private readonly mcpCalls?: McpCliCalls<Locals>;
-  constructor(program: AppSpec) {
+  constructor(
+    /** Declarative configuration for one standalone app. */
+    program: AppSpec,
+  ) {
+    if ("children" in program) {
+      throw new TypeError("Keyed child apps are no longer supported. Declare ordinary nested commands or share declarations directly.");
+    }
     cliValidateProgram(program);
     Object.freeze(program);
     this.spec = program;
-    this.childSnapshot = composeChildren(program.children ?? {});
-    this.runtimeProgram = composeRuntimeProgram(program, this.childSnapshot);
-    cliValidateProgram(this.runtimeProgram);
+    this.runtimeProgram = snapshotRuntimeProgram(program);
     this.caps = resolveCapabilities(this.runtimeProgram);
     const generated = generatedCliCommands(this.runtimeProgram);
     const parseRoot = cliParseRoot(this.runtimeProgram);
@@ -318,89 +213,48 @@ export class App {
     this.parseRootMerged = { ...parseRoot, commands: [...parseRoot.commands, ...generated] };
     this.presentationRoot = { ...presentationRoot, commands: [...presentationRoot.commands, ...generated] };
     this.cliCatalog = this.buildCliCatalog(this.runtimeProgram);
-    const httpGuards = new Map(this.childSnapshot.http.map((entry) => [entry.route, entry.guard]));
-    const httpSources = new Map(this.childSnapshot.http.map((entry) => [entry.route, entry]));
     if (this.runtimeProgram.http !== undefined) {
       this.httpCatalog = createHttpCatalog<Locals>(this.runtimeProgram.http.routes, {
-        guard: program.http?.guard,
-        guardsByRegistration: httpGuards,
-        decorateInvoke: (registration, invoke, rawInputs, base) => {
-          const child = httpSources.get(registration);
-          return invoke(rawInputs, child === undefined ? base : scopeChildInvocation(base, child.source));
-        },
+        guard: this.runtimeProgram.http.guard,
       });
       for (const route of this.httpCatalog.routes) {
-        const child = this.childSnapshot.http.find((entry) => entry.route.id === route.spec.id);
         registerInvocationHooks(route.declaration, {
           path: ["http", route.spec.id],
-          hooks: child === undefined ? program.hooks : child.hooks,
-          reporter: child === undefined ? program.errorReporter : child.errorReporter,
+          hooks: program.hooks,
+          reporter: program.errorReporter,
         });
       }
       this.httpMirror = createHttpMirror<Locals>(this.httpCatalog);
     }
-    const rpcGuards = new Map(this.childSnapshot.jsonRpc.map((entry) => [entry.method, entry.guard]));
-    const rpcSources = new Map(this.childSnapshot.jsonRpc.map((entry) => [entry.method, entry]));
     if (this.runtimeProgram.jsonRpc !== undefined) {
       this.rpcCatalog = createJsonRpcCatalog<Locals>({
         methods: this.runtimeProgram.jsonRpc.methods,
-        guard: program.jsonRpc?.guard,
-        guardsByRegistration: rpcGuards,
-        decorateInvoke: (method, invoke, rawInputs, base) => {
-          const child = rpcSources.get(method);
-          return invoke(rawInputs, child === undefined ? base : scopeChildInvocation(base, child.source));
-        },
+        guard: this.runtimeProgram.jsonRpc.guard,
       });
       for (const method of this.rpcCatalog.methods) {
-        const child = this.childSnapshot.jsonRpc.find((entry) => entry.method.name === method.method.name);
         registerInvocationHooks(method.declaration, {
           path: ["rpc", method.method.name],
-          hooks: child === undefined ? program.hooks : child.hooks,
-          reporter: child === undefined ? program.errorReporter : child.errorReporter,
+          hooks: program.hooks,
+          reporter: program.errorReporter,
         });
       }
       this.rpcMirror = createJsonRpcMirror<Locals>(this.rpcCatalog);
     }
     if (this.runtimeProgram.mcp !== undefined) {
-      this.mcpRegistry = createMcpRegistry<Locals>(this.runtimeProgram.mcp.tools, {
-        guard: program.mcp?.guard,
+      const mcp = this.runtimeProgram.mcp;
+      this.mcpResources = createMcpResources(mcp.resources ?? []);
+      this.mcpRegistry = createMcpRegistry<Locals>(mcp.tools, {
+        guard: mcp.guard,
+        resources: this.mcpResources,
         decorateInvoke: (name, invoke, rawInputs, base, tasks) =>
           this.invokeMcpWithHooks(invoke, name, rawInputs, base, tasks),
       });
-      const childTaskRoutes = this.childSnapshot.mcpTasks.map((task) => ({
-        prefix: task.path.join("__"),
-        provider: task.provider,
-        ...(task.guard === undefined ? {} : { guard: task.guard }),
-        prepareBase: (base: InvocationBase<Locals>): InvocationBase<Locals> =>
-          scopeChildInvocation(base, task.source),
-        decorateInvoke: (
-          method: "tasks/get" | "tasks/update" | "tasks/cancel" | "subscriptions/listen",
-          rawInputs: unknown,
-          base: InvocationBase<Locals>,
-          invoke: () => Promise<InvocationOutcome<unknown>>,
-        ): Promise<InvocationOutcome<unknown>> =>
-          this.invokeMcpTaskWithHooks(method, invoke, rawInputs, base, task),
-      }));
-      const childToolRoutes = new Map(
-        this.childSnapshot.mcp.map((entry) => {
-          const owner = this.childSnapshot.mcpTasks.find(
-            (task) =>
-              task.path.length === entry.path.length &&
-              task.path.every((segment, index) => segment === entry.path[index]),
-          );
-          return [entry.tool.name, owner?.path.join("__")] as const;
-        }),
-      );
-      if (this.runtimeProgram.mcp.tasks !== undefined || childTaskRoutes.length > 0) {
+      if (mcp.tasks !== undefined) {
         this.mcpTasks = createMcpTaskRuntime({
-          ...(this.runtimeProgram.mcp.tasks === undefined
-            ? {}
-            : { provider: this.runtimeProgram.mcp.tasks }),
-          ...(program.mcp?.guard === undefined ? {} : { guard: program.mcp.guard }),
+          provider: mcp.tasks,
+          ...(mcp.guard === undefined ? {} : { guard: mcp.guard }),
           decorateInvoke: (method, rawInputs, base, invoke) =>
             this.invokeMcpTaskWithHooks(method, invoke, rawInputs, base),
-          childToolRoutes,
-          routes: childTaskRoutes,
         });
       }
       this.mcpCalls = createMcpCliCalls({
@@ -830,14 +684,13 @@ export class App {
     const entries = new Map<string, CliCatalogEntry>();
     const register = (node: Command, path: readonly string[], pathNames: readonly string[]): void => {
       if (hasHandler(node)) {
-        const child = childCliSnapshotForPath(this.childSnapshot, path);
         const compile = compileGuardPlan<unknown, Locals>();
         const operation = node.guard as
           | Guard<unknown, Locals, object>
           | { readonly mode: "override"; readonly run: Guard<unknown, Locals, object> }
           | "public"
           | undefined;
-        const runtimeSurface = child === undefined ? program.cli?.guard : child.guard;
+        const runtimeSurface = program.cli?.guard;
         const guardPlan =
           operation === undefined
             ? compile({ surface: runtimeSurface })
@@ -858,13 +711,8 @@ export class App {
         } as BoundDeclaration<z.ZodType, unknown, Locals>;
         entries.set(JSON.stringify(path), {
           declaration,
-          ...(child === undefined
-            ? { hooks: program.hooks, errorReporter: program.errorReporter }
-            : {
-                hooks: child.hooks,
-                errorReporter: child.errorReporter,
-                source: child.source,
-              }),
+          hooks: program.hooks,
+          errorReporter: program.errorReporter,
         });
         return;
       }
@@ -982,10 +830,7 @@ export class App {
         outcome = await invokeBound({
           declaration: entry.declaration,
           rawInputs: bound.rawInputs,
-          base:
-            entry.source === undefined
-              ? ({ ...bound.base, locals } as typeof bound.base)
-              : scopeChildInvocation({ ...bound.base, locals } as typeof bound.base, entry.source),
+          base: { ...bound.base, locals } as typeof bound.base,
         });
         process.stdout.write(outcome.stdout);
         process.stderr.write(outcome.stderr);
@@ -1049,10 +894,10 @@ export class App {
 
   async serveMcp(overrides: ServeOverrides = {}): Promise<void> {
     void overrides;
-    if (this.mcpRegistry === undefined) throw new TypeError("MCP is not configured");
+    if (this.mcpRegistry === undefined || this.mcpResources === undefined) throw new TypeError("MCP is not configured");
     await serveMcpStdio({
       registry: this.mcpRegistry,
-      ...(this.mcpTasks === undefined ? {} : { tasks: this.mcpTasks }),
+      resources: this.mcpResources,
       serverInfo: { name: this.spec.key, version: this.spec.version },
       ...(this.spec.mcp?.instructions === undefined ? {} : { instructions: this.spec.mcp.instructions }),
       createSeedLocals: () => ({ requestId: randomUUID() }) as Locals,
@@ -1189,12 +1034,8 @@ export class App {
     /** Capability-aware Tasks access supplied by the dispatcher. */
     tasks?: import("../mcp/tasks.ts").McpTaskAccess,
   ): Promise<InvocationOutcome<unknown>> {
-    const child = this.childSnapshot.mcp.find((entry) => entry.tool.name === name);
-    const selectedBase =
-      child === undefined ? base : scopeChildInvocation(base, child.source);
-    const hooks = child === undefined ? this.spec.hooks : child.hooks;
-    const reporter = child === undefined ? this.spec.errorReporter : child.errorReporter;
-    if (hooks === undefined && reporter === undefined) return invoke(rawInputs, selectedBase, tasks);
+    const { hooks, errorReporter: reporter } = this.spec;
+    if (hooks === undefined && reporter === undefined) return invoke(rawInputs, base, tasks);
     const scope: InvocationScope = {
       stdout: "",
       stderr: "",
@@ -1203,15 +1044,15 @@ export class App {
       },
       forbidChdir: true,
       closed: false,
-      metadata: { source: selectedBase.source, surface: selectedBase.surface },
-      signal: selectedBase.signal,
+      metadata: { source: base.source, surface: base.surface },
+      signal: base.signal,
     };
     return runInInvocationScope(scope, async () => {
       const outcome = await runInvocationHookLifecycle(
         { path: ["mcp", name], hooks, reporter },
-        selectedBase,
+        base,
         rawInputs,
-        () => invoke(rawInputs, selectedBase, tasks),
+        () => invoke(rawInputs, base, tasks),
         () => ({ stdout: scope.stdout, stderr: scope.stderr }),
       );
       return { ...outcome, stdout: `${scope.stdout}${outcome.stdout}`, stderr: `${scope.stderr}${outcome.stderr}` };
@@ -1228,11 +1069,8 @@ export class App {
     rawInputs: unknown,
     /** Fresh request-owned source, signal, and locals. */
     base: InvocationBase<Locals>,
-    /** Optional child ownership; omitted for parent operations. */
-    owner?: ChildMcpTaskSnapshot,
   ): Promise<InvocationOutcome<unknown>> {
-    const hooks = owner === undefined ? this.spec.hooks : owner.hooks;
-    const reporter = owner === undefined ? this.spec.errorReporter : owner.errorReporter;
+    const { hooks, errorReporter: reporter } = this.spec;
     if (hooks === undefined && reporter === undefined) return invoke();
     const scope: InvocationScope = {
       stdout: "",
@@ -1247,7 +1085,7 @@ export class App {
     };
     return runInInvocationScope(scope, async () => {
       const outcome = await runInvocationHookLifecycle(
-        { path: ["mcp", ...(owner?.path ?? []), ...method.split("/")], hooks, reporter },
+        { path: ["mcp", ...method.split("/")], hooks, reporter },
         base,
         rawInputs,
         invoke,

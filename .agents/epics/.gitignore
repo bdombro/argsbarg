@@ -1,0 +1,16 @@
+# Live swarm logs and SQLite sidecars
+/*/plans/*/bus.db
+/*/plans/*/bus.db-*
+
+# Per-task execution ceremony (regenerated or reconciled during a run)
+/*/plans/*/architecture/tasks/
+/*/plans/*/architecture/task-types/
+/*/plans/*/implementation/tasks/
+/*/plans/*/implementation/task-types/
+
+# Generated outputs and live implementation rollups
+/*/plans/*/design/assets/generated/
+/*/plans/*/implementation/briefs/
+/*/plans/*/implementation/README.md
+/*/plans/*/implementation/state.yaml
+/*/plans/*/implementation/status.md

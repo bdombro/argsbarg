@@ -1,6 +1,8 @@
 <!-- Defines the executable consumer test contract for each modern SDK capability. -->
 # v10 SDK capability test matrix
 
+> Use the [six-plan ownership map](../../epics/E1__argsbarg_v10/README.md#coverage-ownership) for scheduling. Slice references below identify the original recipes.
+
 Source and live status: [SDK checklist](sdk-capabilities.md). Architecture and consumer examples: [interfaces](interfaces.md). Delivery order: [slices](delivery-spec.md#delivery-order-and-boundaries). These are **planned tests, not passing results**.
 
 Under D8 the installed consumer uses Argsbarg entry points only, including its client, types, transports and extensions. Any direct SDK role in these recipes is a separate comparison fixture or peer, not the app under test. A case lacking an Argsbarg route remains open. Check the consumer examples and test app for direct SDK imports and calls as well as runtime behavior.

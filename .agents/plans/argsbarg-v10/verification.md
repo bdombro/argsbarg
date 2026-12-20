@@ -1,6 +1,8 @@
 <!-- Defines pre-swarm V10 proof, false-positive controls, and release reconciliation. -->
 # Argsbarg v10 verification spec
 
+> Apply these recipes within each [E1 plan](../../epics/E1__argsbarg_v10/README.md#coverage-ownership). The integrated matrix is P6 work, not an entry condition for P1.
+
 Revision: `verification-r7` · Test plan; no candidate checks run. Inputs: [delivery](delivery-spec.md), [requirements](requirements.md), [named SDK capability tests](capability-tests.md), and [Tasks clause map](tasks-conformance.md). SDK probes are feasibility evidence only.
 
 ## Setup and evidence

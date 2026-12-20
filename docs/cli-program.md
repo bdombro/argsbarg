@@ -108,38 +108,13 @@ Add repeatable `--header name:value` with `--relay <url>` for one explicit remot
 
 Add `--yaml` to `api`, `rpc`, or `mcp call` to read YAML from stdin and present structured results as YAML. JSON is the default. REST relays send and request YAML with this flag; JSON-RPC and MCP relay requests still use their normal protocol formats. Native REST response bodies pass through unchanged.
 
-## Keyed child apps
+## Nested commands and shared declarations
 
-Mount standalone apps as immutable build-time snapshots:
-
-```typescript
-const suite = argsbarg({
-  ...suiteMetadata,
-  children: {
-    billing: { app: billingApp },
-    reports: { app: reportsApp, expose: ["cli", "mcp"] },
-  },
-});
-```
-
-Keys must match `^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$` and are exact, case-sensitive namespaces. `expose` is a non-empty, duplicate-free subset of surfaces configured by the child snapshot; omission exposes every configured child surface. Exposure intersects through nested mounts and never broadens a child's exclusions.
-
-For `billing` mounting a child:
-
-| Child surface | Composed public name |
-| --- | --- |
-| CLI | `billing <authored path>` |
-| REST `/invoices` with id `listInvoices` | `/api/billing/invoices`, `billing__listInvoices` |
-| JSON-RPC `reports.get` | `billing.reports.get` |
-| MCP `list_invoices` | `billing__list_invoices` |
-
-Nested mount paths prefix every name. The child app's own `key` is not publicized. Parent-generated mirror commands target these composed catalogs without another child-specific mirror.
-
-Child `ctx.env.get("TOKEN")` reads only `BILLING_TOKEN`; child `ctx.headers.get("Authorization")` reads only `Billing-Authorization`. Nested keys use `BILLING_REPORTS_` and `billing-reports-`. Lookup is prefix-only, case-insensitive for headers, never falls back to unprefixed or sibling values, and hides descendant prefixes from an ancestor child. Code that reads `process.env` directly remains outside this invocation boundary.
-
-Parent transport admission can seed fresh `locals`, then the child's own surface and operation guards run. Child hooks and error reporters remain attached and run once. The parent surface guard and hooks do not apply to child declarations. Only the parent starts transports and owns discovery, readiness, shutdown, and listener configuration. The child `run()` and serve methods are never called, and child listeners, OAuth, packaging, lifecycle, stores, Tasks, and resources are not merged.
-
-Startup rejects invalid or unsupported exposure, invalid keys, colliding public identities, overlapping sibling credential prefixes, and exposed surfaces the child does not configure. Disabled CLI subtrees remain unregistered; hidden callable declarations still reserve their dispatch identity and can collide. See [keyed child apps](use-cases/child-apps.md) for the full contract.
+Put related commands under a regular `command({ key, description, commands })` group.
+Standalone apps can import the same command declarations and handlers. Register any
+shared REST routes, JSON-RPC methods, and MCP tools explicitly in each app. Apps that
+used the old `children` configuration must migrate before launch.
+See [Migrating keyed child apps](use-cases/child-apps.md).
 
 ## Configuration directory
 

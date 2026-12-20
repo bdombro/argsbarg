@@ -1,9 +1,9 @@
 # MCP
 
-Argsbarg implements the fixed MCP `2026-07-28` surface. Register tools explicitly with `tool()` and one immutable startup registry:
+Declare tools with `tool()` and launch over stdio with a client that supports MCP `2026-07-28`.
 
 ```typescript
-import { tool } from "argsbarg";
+import { argsbarg, tool } from "argsbarg";
 import { z } from "zod";
 
 const greet = tool()({
@@ -13,9 +13,44 @@ const greet = tool()({
   outputSchema: z.strictObject({ message: z.string() }),
   handler: ({ inputs }) => ({ message: `hello ${inputs.name}` }),
 });
+
+const app = argsbarg({
+  commands: [],
+  description: "Greeting tools",
+  key: "myapp",
+  mcp: { tools: [greet] },
+  version: "1.0.0",
+});
+
+await app.run();
 ```
 
-Add tools to `mcp.tools`. Discovery and dispatch use that same registry. `server/discover` and `tools/list` expose the deterministic catalog; `tools/call` invokes a registered declaration.
+```bash
+node myapp.mjs serve mcp --stdio
+```
+
+The official SDK handles negotiation, discovery, and the stdio connection. Argsbarg runs the selected declaration with its Zod inputs, guards, hooks, and request-local context.
+
+## Instructions and guides
+
+Set `mcp.instructions` to a short string if the client needs usage guidance during discovery. Register longer guides by URI in `mcp.resources` when needed.
+
+```typescript
+mcp: {
+  tools: [greet],
+  instructions: "Read example://greetings/guide for greeting conventions.",
+  resources: [{
+    uri: "example://greetings/guide",
+    name: "Greeting conventions",
+    mimeType: "text/plain",
+    text: "Use the person's preferred name.",
+  }],
+}
+```
+
+A tool description can point to the URI for its relevant guide. SDK stdio clients can list guides with `resources/list` and read one with `resources/read`. For tool-only clients, Argsbarg registers `mcp_resource_read` when at least one resource exists. Call it with `{ "uri": "example://greetings/guide" }` and read `structuredContent.text`. Both reads use the same registered content and the configured MCP surface guard. Guide metadata and server instructions are visible during discovery and listing as applicable.
+
+URIs identify app-supplied strings. Argsbarg reads them by exact match, rejects duplicate registrations, and never opens a file from a request URI. Apps can bundle text or load it before declaration. See the [shipped agent-plugin example](../examples/agent-plugin/README.md) for a bundled guide.
 
 ## Guards and caller seeds
 
@@ -63,11 +98,12 @@ The MCP guard/tool plan runs identically for HTTP `tools/call`, stdio, and local
 
 ## Launch
 
-```bash
-myapp serve mcp --stdio
-```
+The v10 plugin MVP accepts `2026-07-28` over SDK stdio. Clients using the
+`2025-11-25` initialize handshake need a modern connection path. Keep stdin open
+until expected responses arrive. EOF cancels outstanding requests.
 
-For Streamable HTTP, configure the MCP surface and run it on the shared listener:
+Existing MCP HTTP consumers can keep the v9-compatible shared-listener path.
+Use the same explicit MCP declaration and run:
 
 ```bash
 myapp serve mcp
@@ -94,14 +130,13 @@ Client configuration:
 
 ## Results
 
-Tool declarations return ordinary values or errors through `AppError`. Discovery schemas come from Zod. The optional `resultType`, cache metadata, progress notifications, and request cancellation follow the selected protocol.
+Tool declarations return ordinary values or errors through `AppError`. Discovery schemas come from Zod. For native content such as an image or resource link, set `resultMode: "mcp"` and return a `McpToolResult` from the Argsbarg type export. The declared output schema then describes the result’s `structuredContent`. Stdio progress is opt-in per request and stops when the call settles or is cancelled.
 
 Concurrent calls overlap by default in the shared dispatcher. Caller, locals, captured output, progress, and cancellation stay request-local. `process.chdir` is forbidden during overlapping MCP work.
 
 ## Tasks
 
-Configure `mcp.tasks` to support the MCP `2026-07-28` Tasks extension without giving
-Argsbarg a queue, worker, store, or scheduler:
+The retained HTTP path supports the v9-style `mcp.tasks` provider. SDK stdio in the plugin MVP serves ordinary tools and resources. Apps providing Tasks over the HTTP path own the queue, worker, store, and scheduler.
 
 ```typescript
 const mcp = {
@@ -140,15 +175,6 @@ expired, or inaccessible tasks (`-32602`). Unexpected provider failures return
 `-32603`. The provider owns authorization, state, pending input, results, cancellation,
 persistence, and expiry.
 
-Mounted child apps keep their own Tasks provider. A child task reference is public as
-`${mountPath.join("__")}__${localTaskId}`; follow-ups strip that exact prefix before
-calling the child provider and run the child's guard, hooks, error reporter, and
-scoped credential view. A child without `mcp.tasks` gets `available: false`; Argsbarg
-never probes the parent or another child. Parent task IDs stay unprefixed, so each
-app-owned provider remains an explicit namespace rather than a fallback chain. App-owned
-local IDs that collide with a mounted descendant prefix are rejected by `reference`
-instead of becoming ambiguously routeable.
-
 Task snapshots are `working`, `input_required`, `completed`, `failed`, or `cancelled`.
 They require `taskId`, `createdAt`, `lastUpdatedAt`, and `ttlMs`; completed tasks add a
 `result`, failed tasks add a JSON-RPC `error`, and input-required tasks add
@@ -156,7 +182,7 @@ They require `taskId`, `createdAt`, `lastUpdatedAt`, and `ttlMs`; completed task
 Polling follow-ups do not emit inline progress. Providers can opt into task
 status push with `watch`. Clients that declare `io.modelcontextprotocol/tasks`
 can send `subscriptions/listen` with `notifications: { taskIds: [taskId] }`
-over HTTP SSE or stdio. On HTTP use `Mcp-Method: subscriptions/listen` and omit
+over HTTP SSE. Use `Mcp-Method: subscriptions/listen` and omit
 `Mcp-Name`. The acknowledgment lists only authorized IDs that the server
 agreed to watch; subsequent `notifications/tasks` carry detailed snapshots and
 the subscription ID. Progress during a job can be shown through snapshot
@@ -164,11 +190,15 @@ fields such as `statusMessage`; these are not `notifications/progress` frames.
 
 After subscribing, including after reconnect, call `tasks/get` to catch changes
 that happened before the watch opened. Do not overwrite a newer snapshot with
-an older one (`lastUpdatedAt`). Closing the SSE stream or sending stdio
-`notifications/cancelled` for the subscription stops observing; it does not
-cancel the durable job. Use `tasks/cancel` for that. Whether completion starts
+an older one (`lastUpdatedAt`). Closing the SSE stream stops observation. Use `tasks/cancel` to cancel the durable job. Whether completion starts
 another agent turn depends on the host.
 See [Durable MCP work](use-cases/tasks.md) for the ownership and storage split.
+
+## Migrate keyed apps
+
+Apps with the old `children` option must register declarations directly. Move CLI groups
+to ordinary commands and set any intended tool, route, or method prefixes explicitly.
+See the [migration guide](use-cases/child-apps.md) for credential and policy migration.
 
 ## Local mirror and relay
 

@@ -1,19 +1,16 @@
 /*
-Exercises a mining-style app-owned job over SSE and NDJSON, including
+Exercises a mining-style app-owned job over the compatibility HTTP/SSE mount, including
 authorization, resume by readback, and transport-specific subscription teardown.
 */
 
 import assert from "node:assert/strict";
 import { EventEmitter, on, once } from "node:events";
-import { createInterface } from "node:readline";
-import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { z } from "zod";
 import { allow, deny } from "../core/invocation.ts";
 import { createMcpHttpMount } from "./http.ts";
 import { MCP_CLIENT_CAPABILITIES_KEY, MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_KEY } from "./protocol.ts";
 import { createMcpRegistry, tool } from "./registry.ts";
-import { serveMcpStdio } from "./stdio.ts";
 import { createMcpTaskRuntime, MCP_TASKS_EXTENSION, type McpTask, McpTaskNotFoundError } from "./tasks.ts";
 
 /** Identifies the stream on a wire notification or completion. */
@@ -33,8 +30,7 @@ interface Frame {
   error?: { code: number };
 }
 
-for (const transport of ["http", "stdio"] as const) {
-  test(`${transport} pushes mining progress and completion and reconnects without cancelling the job`, {
+test("HTTP pushes mining progress and completion and reconnects without cancelling the job", {
     timeout: 5_000,
   }, async () => {
     const changes = new EventEmitter();
@@ -98,11 +94,6 @@ for (const transport of ["http", "stdio"] as const) {
         },
       }],
     });
-    const stdin = new PassThrough();
-    const stdout = new PassThrough();
-    const lines = createInterface({ input: stdout });
-    const stdioFrames = lines[Symbol.asyncIterator]();
-    let localCaller = "owner";
     const subscriptionShutdown = new AbortController();
     const mount = createMcpHttpMount({
       middleware: (_request, { headers }) => ({ kind: "next", locals: { caller: headers.get("x-caller") ?? "" } }),
@@ -111,22 +102,6 @@ for (const transport of ["http", "stdio"] as const) {
       subscriptionShutdown: subscriptionShutdown.signal,
       tasks,
     });
-    const serve = transport === "stdio" ? serveMcpStdio({
-      createSeedLocals: () => ({ caller: localCaller }),
-      registry,
-      serverInfo,
-      stdin,
-      stdout,
-      tasks,
-    }) : undefined;
-
-    /** Reads the next NDJSON frame from the simulated stdio connection. */
-    const readStdio = async (): Promise<Frame> => {
-      const { done, value } = await stdioFrames.next();
-      assert.equal(done, false);
-      return JSON.parse(value);
-    };
-
     /** Sends one request using the transport's real wire envelope. */
     async function send(id: number, method: string, params: Record<string, unknown>, caller = "owner") {
       const body = JSON.stringify({
@@ -142,11 +117,6 @@ for (const transport of ["http", "stdio"] as const) {
           },
         },
       });
-      if (transport === "stdio") {
-        localCaller = caller;
-        stdin.write(`${body}\n`);
-        return undefined;
-      }
       const name = params.name ?? params.taskId;
       return mount.handle(new Request("http://localhost/mcp", {
         body,
@@ -161,34 +131,29 @@ for (const transport of ["http", "stdio"] as const) {
       }), { signal: new AbortController().signal });
     }
 
-    /** Reads one terminal JSON reply across either transport. */
+    /** Reads one terminal HTTP JSON reply. */
     async function call(id: number, method: string, params: Record<string, unknown>): Promise<Frame> {
       const response = await send(id, method, params);
-      return response === undefined ? readStdio() : response.json();
+      return response.json();
     }
 
     /** Opens the requested filter and exposes a pull-based wire reader and cancellation. */
     async function listen(id: number, taskIds: string[], caller?: string) {
       const response = await send(id, "subscriptions/listen", { notifications: { taskIds, toolsListChanged: true } }, caller);
-      if (response !== undefined) assert.equal(response.headers.get("content-type"), "text/event-stream");
-      const reader = response?.body?.getReader();
+      assert.equal(response.headers.get("content-type"), "text/event-stream");
+      const reader = response.body?.getReader();
+      assert.ok(reader);
       return {
         /** Reads the next notification without waiting for the subscription to close. */
         read: async (): Promise<Frame> => {
-          if (reader === undefined) return readStdio();
           const value = await reader.read();
           assert.equal(value.done, false);
           const text = new TextDecoder().decode(value.value);
           assert.match(text, /^data: .+\n\n$/);
           return JSON.parse(text.slice(6));
         },
-        /** Cancels the subscription using the transport-specific signal. */
-        cancel: async () => {
-          if (reader !== undefined) await reader.cancel();
-          else stdin.write(`${JSON.stringify({
-            jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id },
-          })}\n`);
-        },
+        /** Cancels the HTTP response stream. */
+        cancel: () => reader.cancel(),
       };
     }
 
@@ -256,8 +221,7 @@ for (const transport of ["http", "stdio"] as const) {
       assert.deepEqual(snapshot, readback);
 
       const shutdown = once(watched, "stopped");
-      if (transport === "http") subscriptionShutdown.abort();
-      else stdin.end();
+      subscriptionShutdown.abort();
       assert.equal((await reconnect.read()).method, "notifications/cancelled");
       const end = await reconnect.read();
       assert.equal(end.id, 5);
@@ -266,10 +230,5 @@ for (const transport of ["http", "stdio"] as const) {
       assert.equal(jobCancellations, 0);
     } finally {
       subscriptionShutdown.abort();
-      stdin.end();
-      stdout.resume();
-      lines.close();
-      await serve;
     }
   });
-}

@@ -30,8 +30,6 @@ export type {
   AppHooks,
   AppSpec,
   AppSpecFields,
-  ChildAppMount,
-  ChildSurface,
   CliAppConfig,
   CliExposureConfig,
   ClientErrorOverride,
@@ -102,9 +100,11 @@ export type {
   McpHttpMiddlewareResult,
 } from "./mcp/http.ts";
 export type {
+  McpToolResult,
   McpToolSpec,
 } from "./mcp/registry.ts";
 export { tool } from "./mcp/registry.ts";
+export type { McpResource } from "./mcp/resources.ts";
 export { isMcpTaskInputResponse } from "./mcp/task-payloads.ts";
 export type {
   McpTask,

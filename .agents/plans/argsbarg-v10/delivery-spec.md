@@ -1,6 +1,8 @@
 <!-- Defines the implementation slices, dependencies and release checks for Argsbarg v10. -->
 # Argsbarg v10 delivery spec
 
+> [E1 coverage ownership](../../epics/E1__argsbarg_v10/README.md#coverage-ownership) replaces this execution order. Keep the V-slices as references for scope and evidence; they are not frozen Engineering Plans.
+
 Revision: `delivery-r7` · **Implementation plan; not started.** Inputs: [design](design.md), [requirements](requirements.md), [research](research.md), [interface previews](interfaces.md), [verification](verification.md), and [named capability tests](capability-tests.md). Product comparison: `v9.3.0` at `bba9ae0ca1cb223a036b6632273733f7ccf9d1c4`; standalone built-stdio fixture at `d6818a08ad80af81f844f83bb7f5f0fa42abd6cd`. Local branch `v10`.
 
 ## Firm behavior and open implementation boundary

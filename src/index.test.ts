@@ -10,16 +10,16 @@ import * as publicApi from "./index.ts";
 import {
   argsbarg,
   allow,
-  type ChildAppMount,
-  type ChildSurface,
   type CliAppConfig,
   command,
   type McpHttpConfig,
   type McpHttpMiddleware,
   type McpHttpMiddlewareContext,
   type McpHttpMiddlewareResult,
+  type McpResource,
   type McpTask,
   type McpTaskProvider,
+  type McpToolResult,
   type McpToolSpec,
   tool,
 } from "./index.ts";
@@ -101,25 +101,26 @@ test("package root exports MCP Tasks provider and handler types", () => {
   assert.equal(tool<{ readonly caller: string }>()(spec).name, "report_task");
 });
 
-test("package root exports D91 child composition types", () => {
-  const child = argsbarg({
-    key: "reports",
-    description: "Reports.",
-    version: "1.0.0",
-    handler: () => "ok",
-  });
-  const surface: ChildSurface = "cli";
-  const mount: ChildAppMount = { app: child, expose: [surface] };
-  const parent = argsbarg({
-    key: "suite",
-    description: "Suite.",
+test("package root exposes guide and rich tool declarations", () => {
+  const guide: McpResource = { uri: "example://guide", name: "Guide", text: "Read this." };
+  const result: McpToolResult = { content: [{ type: "text", text: "Hello" }] };
+  const app = argsbarg({
+    key: "example",
+    description: "Example.",
     version: "1.0.0",
     commands: [command({ key: "status", description: "Status.", handler: () => "ok" })],
-    children: { reports: mount },
+    mcp: {
+      resources: [guide],
+      tools: [tool()({
+        name: "hello",
+        description: "Say hello.",
+        inputSchema: z.strictObject({}),
+        resultMode: "mcp",
+        handler: () => result,
+      })],
+    },
   });
-
-  assert.deepEqual(mount.expose, ["cli"]);
-  assert.equal(typeof parent.invoke, "function");
+  assert.equal(app.spec.mcp?.tools[0]?.name, "hello");
 });
 
 test("package root excludes compiled declaration and registry internals", () => {

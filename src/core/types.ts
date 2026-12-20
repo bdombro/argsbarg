@@ -9,6 +9,7 @@ import type { HttpRouteRegistration } from "../http/routes.ts";
 import type { JsonRpcMethodMetadata } from "../json-rpc/declaration.ts";
 import type { McpHttpConfig } from "../mcp/http.ts";
 import type { McpToolRegistration } from "../mcp/registry.ts";
+import type { McpResource } from "../mcp/resources.ts";
 import type { App } from "../runtime/cli.ts";
 import type { Guard, InvocationContext, OperationGuard } from "./invocation.ts";
 import { toJsonSchema } from "./zod-schema.ts";
@@ -493,6 +494,8 @@ export interface McpAppConfig<Seed extends object = Locals> {
   readonly http?: McpHttpConfig<Seed>;
   /** Optional instructions returned by MCP discovery. */
   readonly instructions?: string;
+  /** App-owned text guides published at explicitly registered MCP resource URIs. */
+  readonly resources?: readonly McpResource[];
   /** Optional bundle and plugin packaging metadata. */
   readonly bundle?: McpBundleConfig;
   /** Package a Claude Desktop `.mcpb` bundle. */
@@ -503,17 +506,6 @@ export interface McpAppConfig<Seed extends object = Locals> {
   readonly cursorPlugin?: boolean;
 }
 
-/** Native app surface that one mounted child may expose. */
-export type ChildSurface = "cli" | "http" | "jsonRpc" | "mcp";
-
-/** One build-time child app mount copied into the parent's fixed declaration catalogs. */
-export interface ChildAppMount {
-  /** Already-built child app snapshotted while the parent is constructed. */
-  readonly app: App;
-  /** Exact child surfaces to expose, or every configured child surface when omitted. */
-  readonly expose?: readonly ChildSurface[];
-}
-
 /**
  * App spec passed to `argsbarg()`.
  * May be a command or command group, plus optional app-level MCP and HTTP config.
@@ -522,8 +514,6 @@ export type AppSpec = Command & AppSpecFields;
 
 /** Root settings shared by grouping and runnable roots (see {@link AppSpec} and `argsbarg()`). */
 export type AppSpecFields = {
-  /** Build-time keyed child app snapshots composed into the parent's fixed catalogs. */
-  readonly children?: Readonly<Record<string, ChildAppMount>>;
   /** User-authored CLI policy; generated mirror commands keep their target surface policy. */
   cli?: CliAppConfig<Locals>;
   /** Opt-out for shell completion generation (`completion bash|zsh|fish`). */

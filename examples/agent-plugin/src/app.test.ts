@@ -17,10 +17,15 @@ describe("mcpPlugin schemas", () => {
     assert.match(result.stdout, /"version":"1\.0\.0"/);
   });
 
-  test("registers an app-owned MCP Tasks provider and probe tool", () => {
-    assert.equal(typeof app.spec.mcp?.tasks?.get, "function");
-    assert.equal(typeof app.spec.mcp?.tasks?.update, "function");
-    assert.equal(typeof app.spec.mcp?.tasks?.cancel, "function");
-    assert.ok(app.spec.mcp?.tools.some((entry) => entry.name === "taskProbe"));
+  test("returns the bundled guide through the registered resource reader", async () => {
+    const guide = app.spec.mcp?.resources?.[0];
+    assert.ok(guide);
+    assert.ok(app.spec.mcp?.instructions?.includes(guide.uri));
+    assert.ok(app.spec.mcp?.tools.find(({ name }) => name === "echo")?.description.includes(guide.uri));
+    const reply = await app.invoke(["mcp", "call", "mcp_resource_read"], {
+      stdin: JSON.stringify({ uri: guide.uri }),
+    });
+    assert.equal(reply.exitCode, 0, reply.stderr);
+    assert.equal(JSON.parse(reply.stdout).structuredContent.text, guide.text);
   });
 });

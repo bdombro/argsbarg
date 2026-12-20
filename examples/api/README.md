@@ -10,7 +10,7 @@ npx example-api --help
 npm install -g example-api
 ```
 
-Requires Node ≥ 22.13 (`node:sqlite`). Shell completions: `example-api completion zsh --help` (also bash and fish).
+Requires Node 22.18.0 or later. Shell completions: `example-api completion zsh --help` (also bash and fish).
 
 ## Commands
 
@@ -52,7 +52,8 @@ The example enables completion, version, and independent REST, JSON-RPC, and MCP
 
 - **MCP server**: add `{ "command": "npx", "args": ["-y", "example-api", "serve", "mcp", "--stdio"] }` to your client's MCP config.
 - **Agent skill**: See `skills/example-api/SKILL.md` for agent command group instructions.
-- **MCP Tasks demo**: call `taskProbe` from a task-capable client. The template owns
+- **MCP Tasks demo**: run `example-api serve mcp` and call `taskProbe` from a
+  task-capable client over the retained HTTP adapter. The template owns
   its in-memory task state and exposes guarded `get`, `update`, and `cancel` callbacks;
   replace that store with the application's real queue or job service.
 
@@ -61,9 +62,9 @@ CLI and local MCP calls may set `EXAMPLE_API_CALLER`; MCP HTTP requests may set
 only. Replace the demonstration policy with real credential verification before
 protecting an application.
 
-The template stays standalone rather than mounting a child app merely to
-demonstrate composition. Apps that need it use keyed `children` mounts and keep
-each child declaration's own guards and hooks.
+The template registers each CLI command, HTTP route, JSON-RPC method, and MCP
+tool directly. Other apps can share those declarations and configure their own
+guards and hooks.
 
 
 ## Development

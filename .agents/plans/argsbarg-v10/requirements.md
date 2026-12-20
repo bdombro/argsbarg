@@ -1,6 +1,8 @@
 <!-- Inventory of the pinned v10 product obligations and their source dispositions. -->
 # Argsbarg v10 requirements
 
+> Shared source catalog for [E1](../../epics/E1__argsbarg_v10/README.md). Historical slice references below preserve traceability. Use the six plans for current delivery boundaries and local acceptance.
+
 Revision: `requirements-r6` · Candidate evidence pending. Inputs: [design](design.md), [workflow](workflow.md#source-index), [SDK capability checklist](sdk-capabilities.md), and [Tasks conformance appendix](tasks-conformance.md). Product: released `v9.3.0` (`bba9ae0ca1cb223a036b6632273733f7ccf9d1c4`); fixture only: `main` at `d6818a08ad80af81f844f83bb7f5f0fa42abd6cd`. The [delivery plan](delivery-spec.md) selects the approach; implementation has not started.
 
 [Requirements](#sdk-and-fixed-profile) · [Scope dispositions](#preferences-unselected-changes-and-non-goals) · [Open questions](#open-questions-and-stop-conditions) · [Interactions](#cross-section-interactions) · [Open v9 rows](#v9-rows-that-remain-open) · [Design coverage](#design-coverage-index) · [Source dispositions](#source-dispositions)
@@ -132,7 +134,7 @@ The same applicable `R-T*` observations need separate HTTP and stdio results. Po
 | R-L21 | B5, S5, I6 startup reference | Report ready only after all selected binds succeed; no provisional readiness during partial startup. | U |
 | R-L22 | B5, S5, I4 listener evidence, I5 Phase 2 | Rollback and shutdown remove only the owned Unix socket identity; a foreign or replaced path remains untouched. | U |
 | R-L23 | B6, S7, I6 startup reference | Graceful shutdown leaves borrowed app dependencies open; ownership, not reachability, determines cleanup. | U |
-| R-U01 | G4, D2, S5/S7, Q3, I3 [README][product] | Compare package/runtime, Node 20+ consumer floor, Zod 4 peer floor, TS declarations/provider API, mounts, policy/config/launch and public IDs against v9. Node 22.18+ source-test prerequisites are not a consumer floor change. | U |
+| R-U01 | G4, D2, S5/S7, Q3, I3 [README][product] | Compare package/runtime, the approved Node 22.18.0 v10 minimum and v9’s Node 20 baseline, Zod 4 peer floor, TS declarations/provider API, mounts, policy/config/launch and public IDs. | U |
 | R-U02 | G4, D2/D6, Q3 | For each changed or retired MCP interface, document benefit/cost, affected consumers and tested migration/recovery. Non-MCP breaks and extra Tasks conformance exceptions are outside D6. | U |
 | R-U03 | G4, D2/D5, B5, S5 | Document first launch (including manifests and `/mcp`), configuration, version pins, capabilities and incompatibilities. Update the existing [v9 security guide](../../../docs/security.md) in place for v10. Keep the README link, explain app-owned push access and the v9 guard migration, and check the stdio and hosted HTTP guidance against the release candidate. | U |
 | R-U04 | G4, D2, B5, S5 | Induce startup/upgrade failure and demonstrate returning to a known v9 artifact without silent app data rewrites or replacement jobs. | U |
@@ -170,7 +172,7 @@ These are scope dispositions, not candidate test statuses.
 | P-05 | G1, D3/D6, Q2/Q4, I5 interoperability | Modern public SDK coverage, including resources/prompts, is required. Additional profile or broader host claims need evidence; legacy coverage is not required. |
 | X-01 | B1, D6, I5 interoperability | No transparent federation, automatic cross-protocol endpoints, or inference from CLI declarations. Native client, subscriptions and dynamic registration are in scope; no obligation to convert the old relay into a client. |
 | X-02 | B3–B4, scope, I6 §§7.8/7.9/7.20 | No Argsbarg queue, scheduler, store, worker, retry engine, generic event bus, bundled administration, extra task list/result methods or replay guarantee. |
-| X-03 | D3/D6, scope, I6 §7.13 | Legacy `initialize`, roots-driven cwd integration, and additional revisions are outside implementation scope. Preserve reachable modern SDK input payloads without using host roots to set the process cwd. |
+| X-03 | D3/D6, scope, I6 §7.13 | No custom legacy `initialize` implementation or required legacy revisions. The [P1 legacy stdio check](../../epics/E1__argsbarg_v10/plans/P1__plugin_mvp/README.md#optional-legacy-stdio) is best effort using the SDK. Preserve reachable modern SDK input payloads without using host roots to set the process cwd. |
 | X-04 | D2, B5, scope | No engine coexistence, live switching, new launcher, cross-version active-watch sharing, expired-ID recovery, restart survival for in-memory stores or mixed-version support is assumed. |
 | X-05 | D4, scope, I5 auth handoff | No framework token issuance/storage, inbound-token forwarding upstream or automatic sibling authorization. Verified caller binding to `/mcp` and authorization for an upstream account are different. |
 | X-06 | G4, S6, scope | No full conformance, new Argsbarg UI, host UI/accessibility guarantee or idle-agent wake-up promise. |

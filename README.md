@@ -11,13 +11,43 @@ _____ _______  ____  _____\_ |__ _____ _______  ____
 
 Argsbarg builds a CLI, REST API, JSON-RPC server, and MCP server from explicit declarations. One package and one executable own the surfaces; declarations share business logic without pretending every CLI command is a wire endpoint.
 
-Requirements: Node 20+, Zod 4 peer dependency.
+Requirements: Node 22.18.0 or later and Zod 4.
 
 ## Start
 
 ```bash
 npm install argsbarg zod
 ```
+
+Save a standalone MCP server as `myapp.mjs`.
+
+```javascript
+import { argsbarg, tool } from "argsbarg";
+import { z } from "zod";
+
+await argsbarg({
+  commands: [],
+  description: "Greeting tools",
+  key: "myapp",
+  mcp: {
+    tools: [
+      tool()({
+        name: "greet",
+        description: "Greet someone.",
+        inputSchema: z.strictObject({ name: z.string() }),
+        handler: ({ inputs }) => ({ message: `Hello ${inputs.name}` }),
+      }),
+    ],
+  },
+  version: "1.0.0",
+}).run();
+```
+
+```bash
+node myapp.mjs serve mcp --stdio
+```
+
+## Multiple surfaces
 
 ```typescript
 import { argsbarg, command, method, route, tool } from "argsbarg";
@@ -104,7 +134,7 @@ printf '%s\n' '{"name":"Ada"}' | hello rpc greet
 printf '%s\n' '{"name":"Ada"}' | hello mcp call greet
 ```
 
-Bare `serve` starts every configured HTTP mount. Name a surface, such as `serve http`, to start only that HTTP mount; `serve mcp --stdio` is the separate stdio transport.
+Bare `serve` starts every configured HTTP mount. Name a surface, such as `serve http`, to start only that HTTP mount. `serve mcp --stdio` runs the SDK transport for MCP `2026-07-28`, with optional [instructions and guides](docs/mcp.md#instructions-and-guides).
 
 `api`, `rpc`, and `mcp call` execute locally and read an optional JSON document from stdin. Add `--yaml` for YAML input and structured output, or `--relay <url>` for one explicit request. A relay never falls back to local execution.
 
@@ -114,19 +144,9 @@ Bare `serve` starts every configured HTTP mount. Name a surface, such as `serve 
 
 For MCP over HTTP, `mcp.http.middleware` owns app admission and request seeding after the [Origin check](docs/mcp.md#launch). It returns either `{ kind: "respond", response }` or `{ kind: "next", locals }`. Those locals feed the MCP guard and tool guard. Stdio and local `mcp call` have no HTTP shortcut: guards derive callers from the exclusive local environment source.
 
-Standalone apps can be composed by exact mount key:
-
-```typescript
-const suite = argsbarg({
-  ...suiteMetadata,
-  children: {
-    billing: { app: billingApp },
-    reports: { app: reportsApp, expose: ["cli", "mcp"] },
-  },
-});
-```
-
-Children are immutable build-time snapshots under parent-owned transports. Keys namespace CLI paths, REST paths and operation IDs, RPC methods, MCP tools, MCP task IDs, and scoped `ENV_`/header credential names. Child guards and hooks stay attached; parent surface defaults and hooks do not apply to child declarations. A child MCP Tasks provider owns follow-ups for its exact mounted path; no ancestor or parent provider fallback occurs. This does not merge child processes, listeners, lifecycle, OAuth configuration, stores, or runtime bundles.
+Use ordinary command groups to nest CLI commands. Multiple apps can share
+individual declarations and handlers. For apps upgrading from keyed `children` mounts,
+see [Migrating keyed child apps](docs/use-cases/child-apps.md).
 
 ## Templates
 

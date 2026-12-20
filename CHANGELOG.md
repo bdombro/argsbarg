@@ -7,18 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- **Planning:** v10 does not guarantee compatibility with v9-issued task handles or require a drain before upgrading. Document the limitation.
-- **Planning:** v10 keeps declarative tools through Argsbarg and prefers SDK behavior internally over exact v9 parity. Keep local `mcp call` and one-shot `--relay`. Remove keyed child-app composition from all surfaces; no runtime gateway.
-- **Planning:** a disposable probe verified that guarded declarative tools and direct SDK registrations can share an SDK server over HTTP and stdio. The public API and v9 compatibility scope remain open.
+### Added
 
-- **Planning:** v10 will expose modern public SDK capabilities, including available Tasks APIs, without first-party Tasks gap-filling in the current plan. The capability checklist tracks implementation and verification, not publication. Existing task handle migration and other v9 MCP changes remain undecided.
+- Register text guides with `mcp.resources`. Stdio clients can list and read them with `resources/list` and `resources/read`. Tool-only clients can call the generated `mcp_resource_read` tool. Both read paths apply the configured MCP surface guard. [Instructions and guides](docs/mcp.md#instructions-and-guides)
+- Return native MCP content, such as images and resource links, by setting `resultMode: "mcp"` and returning a `McpToolResult`. [Tool results](docs/mcp.md#results)
+- Verify a clean install of the packed agent-plugin example with `just mcp-plugin-smoke`. The shipped example demonstrates a tool call and both ways to read a bundled guide. [Packed plugin smoke](docs/developing.md#packed-mcp-plugin-smoke)
 
-- **Planning:** the first packed-consumer fixture starts with a tool declared through Argsbarg; add the Tasks cases supported by the adopted SDK. The provider spike confirmed HTTP cleanup but left active watchers on stdio in the tested wiring.
+### Changed
 
-- **Development:** add an opt-in, repo-only stdio smoke test for the built MCP Tasks fallback, progress, and completion behavior.
-- **Planning:** if v10 includes native Tasks push, it won't invoke or require `mcp.guard`; apps own push access. The missing `2026-07-28` capability error for `subscriptions/listen` is a narrow documented exception; tool and polling guard migration is a separate decision. Update the existing security guide with v10 migration and deployment guidance.
-- **Development:** make least friction the MCP default in `AGENTS.md`, favor documented opt-in hardening over presets, require security-related changes to update `docs/security.md`, and replace blanket example requirements with focused coverage.
-- **Docs:** add the v9 security guide covering local and hosted MCP, durable Tasks, and app-owned access policy.
+- Require Node 22.18.0 or later for Argsbarg and its Node templates.
+- `serve mcp --stdio` uses MCP SDK 2.6.0 and serves protocol revision `2026-07-28`. This revision carries protocol metadata per request and offers optional `server/discover`. Argsbarg rejects the `initialize` handshake used by `2025-11-25` and earlier revisions. Keep stdin open until expected replies arrive because EOF cancels pending calls. [Stdio launch](docs/mcp.md#launch)
+- SDK stdio serves ordinary tools and resources. For v9-style `mcp.tasks` providers, use the retained HTTP adapter. Local `mcp call` and one-shot `--relay` remain available. [Tasks over HTTP](docs/mcp.md#tasks) · [Local mirror and relay](docs/mcp.md#local-mirror-and-relay)
+
+### Removed
+
+- Remove keyed `children` app mounts and the `ChildAppMount` and `ChildSurface` types. Apps using mounted namespaces or credential prefixes must declare the intended names and credential lookups explicitly. [Keyed child migration](docs/use-cases/child-apps.md)
+
+### Security
+
+- Update the repository and Homebrew template lockfiles to Zod 4.6.7, which includes the allocation vulnerability fix from 4.6.6. [Security guide](docs/security.md) · [Zod advisory](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)
 
 ## [9.3.0] - 2026-11-21
 

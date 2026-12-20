@@ -22,7 +22,7 @@ When adding or changing commands, schemas, or MCP exposure:
 - Multi-surface commands (Ink + headless + MCP): one `read*Flags(ctx)` per command and one `resolve*Input(flags)` for cross-field rules, so every path shares one struct.
 - `cli.guard` and `mcp.guard` are surface policies. Operation guards supplement them; use `{ mode: "override", run }` or `"public"` only when intentionally replacing that default.
 - `mcp.http.middleware` must return `{ kind: "respond", response }` or `{ kind: "next", locals }`. Verify HTTP credentials there; local MCP callers must derive credentials only from the `env` source.
-- Keep this template standalone. Mount `children` only for a real app-composition need, with exact keys and intentional exposure.
+- Keep this template standalone. For shared functionality, import declaration builders and register each surface explicitly.
 - Schemas live at the top of the command's `command.ts` (a sibling `schemas.ts` only when shared or large): export the Zod schema and a same-named `z.infer` type. Prefer `z.strictObject`; document every field with `.describe("…")` (agents read it; JSDoc isn't emitted).
 
 ## Code conventions

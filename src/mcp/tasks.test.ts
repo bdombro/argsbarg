@@ -8,7 +8,6 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
 import { z } from "zod";
 import type { InvocationBase } from "../core/invocation.ts";
@@ -18,7 +17,7 @@ import { dispatchMcpRequest } from "./dispatcher.ts";
 import { createMcpHttpMount } from "./http.ts";
 import { encodeMcpName, type McpRequest, type McpResultResponse, type McpServerInfo } from "./protocol.ts";
 import { createMcpRegistry, type McpRegistry, tool } from "./registry.ts";
-import { serveMcpStdio, type McpProgressLocals } from "./stdio.ts";
+import type { McpProgressLocals } from "./stdio.ts";
 import { isMcpTaskInputResponse } from "./task-payloads.ts";
 import {
   createMcpTaskRuntime,
@@ -735,121 +734,7 @@ describe("MCP Tasks tool references", () => {
     assert.equal(hookCalls, 2);
   });
 
-  test("routes mounted child task references and follow-ups to the child provider", async () => {
-    const parentFixture = providerFixture();
-    const childFixture = providerFixture();
-    const child = argsbarg({
-      key: "child",
-      description: "Task child.",
-      version: "1.0.0",
-      commands: [],
-      mcp: {
-        tools: [
-          tool<Locals>()({
-            name: "export",
-            description: "Export child work.",
-            inputSchema: z.strictObject({}),
-            handler: ({ mcp }) =>
-              mcp.tasks.available ? mcp.tasks.reference(WORKING_TASK) : { mode: "inline-child" },
-          }),
-        ],
-        tasks: childFixture.provider,
-      },
-    });
-    const parent = argsbarg({
-      key: "parent",
-      description: "Task parent.",
-      version: "1.0.0",
-      commands: [],
-      children: { child: { app: child } },
-      mcp: {
-        tools: [],
-        tasks: parentFixture.provider,
-      },
-    });
-    const internals = parent as unknown as AppTaskInternals;
-    assert.notEqual(internals.mcpRegistry, undefined);
-    assert.notEqual(internals.mcpTasks, undefined);
-    if (internals.mcpRegistry === undefined || internals.mcpTasks === undefined) return;
-    const response = await dispatchMcpRequest({
-      base: base(),
-      registry: internals.mcpRegistry,
-      request: request("child-task", "tools/call", {
-        name: "child__export",
-        arguments: {},
-      }),
-      serverInfo: SERVER_INFO,
-      tasks: internals.mcpTasks,
-    });
-    if (response !== undefined && "result" in response) {
-      assert.equal(resultRecord(response).resultType, "task");
-      assert.equal(resultRecord(response).taskId, "child__job-7");
-    } else {
-      assert.fail("Expected a namespaced child task result");
-    }
-    const followUp = await internals.mcpTasks.dispatch(
-      request("child-get", "tasks/get", { taskId: "child__job-7" }),
-      base("child-user"),
-      SERVER_INFO,
-    );
-    assert.ok("result" in followUp.response);
-    if ("result" in followUp.response) {
-      assert.equal(resultRecord(followUp.response as McpResultResponse).taskId, "child__job-7");
-    }
-    assert.deepEqual(childFixture.calls.map(({ operation, taskId, caller }) => ({ operation, taskId, caller })), [
-      { operation: "get", taskId: "job-7", caller: "child-user" },
-    ]);
-    assert.equal(parentFixture.calls.length, 0);
-  });
 
-  test("does not fall back to a parent provider when a child has no Tasks provider", async () => {
-    const parentFixture = providerFixture();
-    const child = argsbarg({
-      key: "child",
-      description: "Inline child.",
-      version: "1.0.0",
-      commands: [],
-      mcp: {
-        tools: [
-          tool<Locals>()({
-            name: "export",
-            description: "Export child work.",
-            inputSchema: z.strictObject({}),
-            handler: ({ mcp }) =>
-              mcp.tasks.available ? mcp.tasks.reference(WORKING_TASK) : { mode: "inline-child" },
-          }),
-        ],
-      },
-    });
-    const parent = argsbarg({
-      key: "parent",
-      description: "Task parent.",
-      version: "1.0.0",
-      commands: [],
-      children: { child: { app: child } },
-      mcp: { tools: [], tasks: parentFixture.provider },
-    });
-    const internals = parent as unknown as AppTaskInternals;
-    if (internals.mcpRegistry === undefined || internals.mcpTasks === undefined) {
-      assert.fail("Expected composed MCP runtime");
-    }
-    const response = await dispatchMcpRequest({
-      base: base(),
-      registry: internals.mcpRegistry,
-      request: request("inline-child", "tools/call", {
-        name: "child__export",
-        arguments: {},
-      }),
-      serverInfo: SERVER_INFO,
-      tasks: internals.mcpTasks,
-    });
-    if (response !== undefined && "result" in response) {
-      assert.deepEqual(resultRecord(response).structuredContent, { mode: "inline-child" });
-    } else {
-      assert.fail("Expected an inline child result");
-    }
-    assert.equal(parentFixture.calls.length, 0);
-  });
 });
 
 describe("MCP Tasks transports", () => {
@@ -1021,8 +906,7 @@ describe("MCP Tasks transports", () => {
     assert.equal((await response.json()).result.resultType, "complete");
   });
 
-  for (const transport of ["http", "stdio"] as const) {
-    test(`${transport} creates, polls, updates, and cancels a task over the wire`, { timeout: 5_000 }, async () => {
+    test("HTTP creates, polls, updates, and cancels a task over the wire", { timeout: 5_000 }, async () => {
       const fixture = providerFixture();
       const registry = createMcpRegistry([
         tool<Locals & { caller: string }>()({
@@ -1037,11 +921,6 @@ describe("MCP Tasks transports", () => {
         ...options,
         middleware: () => ({ kind: "next", locals: { caller: "http-user" } }),
       });
-      const input = new PassThrough();
-      const output = new PassThrough();
-      const serving = transport === "stdio"
-        ? serveMcpStdio({ ...options, stdin: input, stdout: output, createSeedLocals: () => ({ caller: "stdio-user" }) })
-        : undefined;
       let id = 0;
 
       /** Sends one request and waits for its matching wire reply before advancing the task. */
@@ -1056,33 +935,25 @@ describe("MCP Tasks transports", () => {
             },
           },
         });
-        let reply: McpResultResponse;
-        if (transport === "http") {
-          const response = await mount.handle(new Request("http://localhost/mcp", {
-            method: "POST",
-            headers: {
-              Accept: "application/json, text/event-stream",
-              "Content-Type": "application/json",
-              "Mcp-Method": method,
-              "Mcp-Name": name,
-              "MCP-Protocol-Version": "2026-07-28",
-            },
-            body,
-          }), { signal: new AbortController().signal });
-          assert.equal(response.status, 200);
-          assert.equal(response.headers.get("cache-control"), "no-store");
-          reply = await response.json() as McpResultResponse;
-        } else {
-          const frame = new Promise<Buffer>((resolve) => output.once("data", resolve));
-          input.write(`${body}\n`);
-          reply = JSON.parse((await frame).toString()) as McpResultResponse;
-        }
+        const response = await mount.handle(new Request("http://localhost/mcp", {
+          method: "POST",
+          headers: {
+            Accept: "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "Mcp-Method": method,
+            "Mcp-Name": name,
+            "MCP-Protocol-Version": "2026-07-28",
+          },
+          body,
+        }), { signal: new AbortController().signal });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        const reply = await response.json() as McpResultResponse;
         assert.ok("result" in reply, JSON.stringify(reply));
         assert.equal(reply.id, id);
         return resultRecord(reply);
       }
 
-      try {
         const created = await send("tools/call", "start_job", { name: "start_job" });
         assert.equal(created.resultType, "task");
         assert.equal(created.taskId, "job-7");
@@ -1098,11 +969,6 @@ describe("MCP Tasks transports", () => {
         assert.equal((await send("tasks/cancel", taskId, { taskId })).resultType, "complete");
         const final = await send("tasks/get", taskId, { taskId });
         assert.equal(final.status, "cancelled");
-        assert.deepEqual(fixture.calls.map(({ caller }) => caller), Array(5).fill(`${transport}-user`));
-      } finally {
-        input.end();
-        await serving;
-      }
+        assert.deepEqual(fixture.calls.map(({ caller }) => caller), Array(5).fill("http-user"));
     });
-  }
 });

@@ -1,8 +1,10 @@
 # Durable MCP work
 
-Argsbarg supports the MCP `2026-07-28` Tasks extension without providing a queue,
+The retained Argsbarg HTTP adapter supports the MCP `2026-07-28` Tasks extension without providing a queue,
 worker, scheduler, retry engine, or store. Configure `mcp.tasks` with app-owned
 `get`, `update`, and `cancel` callbacks.
+
+The v10 plugin MVP SDK stdio transport serves ordinary tools and resources.
 
 The app owns:
 
@@ -47,15 +49,9 @@ aborts only that invocation; provider-owned work and storage decide what continu
 Completed tasks carry the original MCP `tools/call` result, including
 `resultType: "complete"`, `content`, and optional `structuredContent`/`isError`.
 
-For keyed child apps, provider ownership is part of task identity. The public id is
-`${mountPath.join("__")}__${localTaskId}` and follow-ups always return to that exact
-child. A child with no provider remains inline; it does not fall back to a parent or
-sibling provider.
-
 Commit the task before returning a reference so the first authorized `tasks/get`
 can find it. Use unguessable IDs and authenticate and authorize each follow-up;
-knowing the task ID alone does not authorize access. Keep mount paths stable for
-live handles. The in-memory examples demonstrate wiring, not durable storage.
+knowing the task ID alone does not authorize access. The in-memory API example demonstrates provider wiring.
 
 Validate the completed result against the originating tool's output schema before
 storing it. Argsbarg checks the wire result at readback, not the original app schema.

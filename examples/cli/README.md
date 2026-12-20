@@ -4,6 +4,8 @@ Argsbarg npm CLI template (npx, MCP, HTTP; options and flags only).
 
 ## Installation
 
+Requires Node 22.18.0 or later.
+
 Run without installing:
 
 ```bash

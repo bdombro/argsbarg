@@ -1,0 +1,11 @@
+schema: architecture-gate/v1
+checks:
+  requirement_traceability: {"owner": "machine", "status": "✅", "evidence": ["Lifecycle validator checks all four design requirements and reverse T/C mappings."]}
+  decision_traceability: {"owner": "machine", "status": "✅", "evidence": ["Lifecycle validator checks all five topic anchors and their T/C mappings."]}
+  task_scope: {"owner": "machine", "status": "✅", "evidence": ["Lifecycle validator checks task scope shapes and immutable brief inputs."]}
+  exclusive_ownership: {"owner": "machine", "status": "✅", "evidence": ["Lifecycle validator compares all file owners for duplicate or overlapping paths."]}
+  brief_completeness: {"owner": "machine", "status": "✅", "evidence": ["Lifecycle validator checks task front matter, required brief sections, and acceptance references."]}
+  dependency_waves: {"owner": "machine", "status": "✅", "evidence": ["Lifecycle validator checks dependencies and derives waves from the two artifact edges into T019."]}
+  concurrency: {"owner": "machine", "status": "✅", "evidence": ["Lifecycle validator derives wave distribution: W1=31, W2=1"]}
+  dependency_intent: {"owner": "human", "status": "✅", "evidence": ["T019 depends on T018 for the updated example source it packages.", "T019 depends on T025 for the clean tarball installation and bundle build path."], "approved_by": "user"}
+  multi_file_exceptions: {"owner": "human", "status": "✅", "evidence": ["T001 updates the npm manifest and lockfile as a single install contract. A manifest-only landing would break npm ci."], "approved_by": "user"}

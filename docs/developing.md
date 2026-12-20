@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Node 22.18+ for type-stripped source tests
+- Node 22.18.0 or later
 - npm
 - just
 - zsh; the repository and template `justfile` recipes use `zsh -eu -o pipefail`
@@ -21,23 +21,21 @@ git diff --check
 
 `just build` replaces `dist/`. The release recipe is the only version-bump path; do not edit package versions manually.
 
-### MCP Tasks smoke test
+### Packed MCP plugin smoke
 
-Run `just mcp-tasks-smoke` on v9 and again after the SDK migration. It launches
-the built server over stdio and checks discovery, listing, the no-Tasks fallback
-(no job starts), and a Tasks-capable client's native task handle, push updates,
-and final `tasks/get` result. The synthetic client advances the fixture through
-a private IPC channel only after subscription acknowledgment. It uses no
-network, model, or credentials and is not published in the npm package.
+Run `just mcp-plugin-smoke` to build Argsbarg, pack it, install it in a fresh copy
+of the agent-plugin example, and launch the bundle with the published manifest
+arguments from an unrelated directory. The pinned SDK client verifies modern
+discovery, an ordinary tool call, and a resource read through both APIs.
 
-For an opt-in real-host run, build first and point the existing `mcp-client-smoke`
-skill at `node /absolute/path/to/argsbarg/scripts/mcp-tasks-smoke-fixture.ts serve mcp --stdio`.
-Call only `start_synthetic_mining` with `{}`. Without the fixture's test IPC
-channel, the job progresses on its own. Inspect `server/discover` and the
-per-request Tasks capability separately from the tool result. If the host
-declares Tasks, look for a subscription acknowledgment, working and completed
-snapshots, and the final result `{ "rows": 3 }`. A normal tool call or a local
-smoke pass does not prove host push delivery, cancellation, or idle-agent wake-up.
+Set `ARGSBARG_SMOKE_NODE` to an absolute path to the Node 22.18.0 executable to
+verify the minimum supported runtime. Set `ARGSBARG_P1_BUNDLE_OUT` to an absolute
+path ending in `example-agent-plugin.mjs` to save the bundle generated from the
+packed install.
+
+The v9 `mcp-tasks-smoke` scripts remain as compatibility and migration evidence.
+Run the old stdio smoke on a v9 checkout. SDK-backed Tasks verification follows
+basic SDK Streamable HTTP.
 
 ## Structure
 

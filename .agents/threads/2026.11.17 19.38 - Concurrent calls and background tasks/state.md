@@ -4,6 +4,12 @@ The existing Argsbarg thread now has a separate v9 implementation plan. B0 is a 
 
 ## Planned follow-up
 
+Resume [E1: Argsbarg v10](../../epics/E1__argsbarg_v10/README.md) on `v10`. The six-plan roadmap supersedes the single M4 handoff. P1 is the plugin MVP; P2 owns SDK-only Tasks. Use the epic for current gates and the original records below for evidence, not release conditions.
+
+[P1 verification](../../epics/E1__argsbarg_v10/plans/P1__plugin_mvp/verification.md) records the locally verified implementation. The alpha remains a separate publication decision.
+
+### Historical v10 handoff
+
 - [Argsbarg v10 workflow](../../plans/argsbarg-v10/workflow.md): M1 pinned
   `design-r6`. The [modern public SDK checklist](../../plans/argsbarg-v10/sdk-capabilities.md)
   cover client and server; every required row gates release and legacy is inventory only.
@@ -43,6 +49,8 @@ The existing Argsbarg thread now has a separate v9 implementation plan. B0 is a 
   No required capability
   has passed on a candidate yet. The [v9 security guide](../../../docs/security.md)
   exists in `1136775`; update it for v10 under R-U03. Do not start M4.
+
+### Separate v9 follow-up
 
 - [MCP Tasks push and v9 closeout](plans/2026.11.21%20-%20MCP%20Tasks%20push%20and%20v9%20closeout.md):
   Phase 1 released on [GitHub](https://github.com/bdombro/argsbarg/releases/tag/v9.2.0)

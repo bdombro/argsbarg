@@ -1,12 +1,26 @@
-# Security in Argsbarg v9
+# Security in Argsbarg
 
-This guide covers v9.3.0. Tasks polling shipped in v9.1.0, push and the shared REST/MCP Origin policy in v9.2.0, and Unix socket listeners in v9.3.0.
+This guide covers SDK stdio in the v10 plugin MVP and the retained v9-style HTTP compatibility path.
 
 Argsbarg exposes the operations you declare, validates requests, routes calls to their exact owner, and runs configured guards. Your app decides who can call a tool or access a resource. Argsbarg does not provide an identity service, issue tokens, or sandbox handlers.
+
+Use a current Zod 4 patch version in app installs. Zod 4.6.6 fixes an
+[allocation vulnerability affecting older versions](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5).
 
 ## Local use and stdio
 
 `myapp serve mcp --stdio` opens no HTTP listener. Run it from a host you trust, with only the environment variables and OS permissions the app needs. The invocation context exposes environment variables by name, not HTTP headers. Use a [guard](cli-program.md#guards) when the process boundary alone is not enough for your app. Keep diagnostics off stdout; it carries the MCP protocol.
+
+## Shared guides
+
+Publish guide text deliberately. Server instructions and resource metadata are
+visible during discovery and listing as applicable. Keep secrets out of guide
+names, descriptions, and URIs. The configured MCP surface guard applies to reads
+through both native `resources/read` and `mcp_resource_read`. Argsbarg resolves
+only exact registered URIs. Apps control the content and its access policy.
+
+Each stdio invocation gets fresh locals and its own cancellation signal. The
+protocol uses stdout. Send deployment and process diagnostics to stderr.
 
 ## Hosted MCP over HTTP
 
@@ -17,12 +31,12 @@ Argsbarg exposes the operations you declare, validates requests, routes calls to
 
 ## Durable Tasks
 
-In v9, `tasks/get`, `tasks/update`, `tasks/cancel`, and `watch` setup run the applicable MCP **surface guard** when configured. A tool-specific guard on the call that created the job does not carry over. The app-owned provider must check access to the exact task on each follow-up. Use unguessable task IDs, but don't treat knowing an ID as authorization.
+On the retained HTTP path, `tasks/get`, `tasks/update`, `tasks/cancel`, and `watch` setup run the applicable MCP **surface guard** when configured. A tool-specific guard on the call that created the job does not carry over. The app-owned provider must check access to the exact task on each follow-up. Use unguessable task IDs, but don't treat knowing an ID as authorization.
 
 For push, check access in `watch` **before** returning the async iterable, not in the body of a lazy generator. The subscription acknowledgment lists only accepted task IDs, so waiting until the first snapshot is too late. Stop reading on abort; closing a stream stops observation, not the job. See [Durable MCP work](use-cases/tasks.md#push-committed-status-changes) for an example.
 
-## Mounted apps, relays, and logs
+## Standalone apps, relays, and logs
 
-- [Mounted children](use-cases/child-apps.md#guards-hooks-and-callers) run their own guards. Parent HTTP admission can seed verified locals, but the parent's surface guard does not apply to a child. Child credential prefixes scope the invocation view; they do not isolate same-process code. Review `expose` when mounting a child; omitting it exposes all the child's configured surfaces.
+- Apps migrating from keyed mounts must explicitly attach each operation's required guards and credential lookup. See [Migrating keyed child apps](use-cases/child-apps.md).
 - [Relays](cli-program.md#local-mirrors-and-relays) don't forward ambient credentials and never fall back to local execution. Send explicit credentials only to a trusted destination. Keep tokens out of shell history and deployment logs.
 - [Built-in access logs](logging.md) omit request bodies, headers, credentials, and locals. Keep secrets out of URLs, custom log fields, and error reports too.

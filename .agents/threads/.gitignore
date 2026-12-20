@@ -1,0 +1,5 @@
+# Ignore verbatim captures and refs; keep READMEs and summaries.
+*/transcript-full.yaml
+*/transcript-nothink.yaml
+*/refs/
+*/continuations.json

@@ -9,6 +9,10 @@ enabled: true
 
 Argsbarg MCP plugin template for Cursor and Claude Code marketplaces (Zod schemas, typed commands, REST CRUD)
 
+## MCP tools
+
+Use the `echo`, `renderJson`, `status`, and `workspaces` tools when the MCP server is connected. Read `agent-plugin://guide` for tool guidance. If your client exposes tools without resource reads, call `mcp_resource_read` with that URI.
+
 ## Execution
 
 Invoke via shell:

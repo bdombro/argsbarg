@@ -4,7 +4,6 @@ This module validates CLI schemas before execution.
 
 import type { z } from "zod";
 import { reservedCommandNames, resolveCapabilities } from "../runtime/capabilities.ts";
-import { CHILD_COMMAND_ROOT } from "../runtime/children.ts";
 import { validateFormatValue } from "./formats.ts";
 import {
   type AppSpec,
@@ -122,12 +121,7 @@ function walkNode(node: Command, program: AppSpec, isRoot: boolean): void {
     }
   }
 
-  if (
-    !isRoot &&
-    hasSubcommands(node) &&
-    (node.options?.length ?? 0) > 0 &&
-    !(node as Command & { [CHILD_COMMAND_ROOT]?: true })[CHILD_COMMAND_ROOT]
-  ) {
+  if (!isRoot && hasSubcommands(node) && (node.options?.length ?? 0) > 0) {
     throw new SchemaValidationError(`command group '${node.key}' cannot define options`);
   }
 

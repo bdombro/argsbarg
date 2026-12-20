@@ -3,6 +3,7 @@ Transport-neutral routing for MCP 2026 discovery, catalog listing, and tool call
 It performs exact registry lookup and is the only bridge from decoded protocol data to D2 invocation.
 */
 
+import { type CallToolResult, specTypeSchemas } from "@modelcontextprotocol/server";
 import { AppError } from "../core/errors.ts";
 import type { InvocationBase, InvocationOutcome } from "../core/invocation.ts";
 import {
@@ -26,6 +27,7 @@ import {
   missingMcpCapabilities,
   supportsTasks,
   type McpTaskAccess,
+  type McpTaskReference,
   type McpTaskRuntime,
   unavailableMcpTaskAccess,
 } from "./tasks.ts";
@@ -198,37 +200,80 @@ export interface McpRegisteredToolCall {
   readonly stderr: string;
 }
 
-/** Invokes one preselected registry entry and exposes its native result with captured output. */
-export async function invokeMcpRegisteredTool<Seed extends object>(
-  /** Exact caller request ID retained by the native response. */
-  id: McpRequestId,
-  /** Exact immutable entry selected by the registry. */
+/** A selected call before any transport writes its envelope. */
+export type McpToolPayload =
+  | { /** Tool result for an ordinary or rich call. */ readonly result: CallToolResult }
+  | { /** Invalid request details for the transport to report. */ readonly invalidParams: string }
+  | { /** Failure when the operation requires an undeclared task capability. */ readonly missingTasks: true }
+  | { /** App-owned task reference retained for the v9-compatible transport. */ readonly task: McpTaskReference };
+
+/** Invocation outcome and transport-independent payload. */
+export interface McpToolExecution {
+  /** Payload ready for the selected transport. */
+  readonly payload: McpToolPayload;
+  /** Exact Argsbarg outcome for policy mapping and diagnostics. */
+  readonly outcome?: InvocationOutcome<unknown>;
+}
+
+/** Runs the already selected tool through Argsbarg once. */
+export async function executeMcpTool<Seed extends object>(
+  /** Registered declaration with its compiled guards and hooks. */
   entry: McpRegisteredTool<Seed>,
-  /** Validated MCP tool arguments object. */
-  argumentsValue: Record<string, unknown>,
-  /** Fresh source, locals, signal, and MCP surface for this invocation. */
+  /** Arguments from the MCP call envelope. */
+  args: Record<string, unknown>,
+  /** Request-scoped context from the selected transport. */
   base: InvocationBase<Seed>,
-  /** Stable identity encoded in local result metadata. */
+  /** Optional task access for compatibility callers. */
+  tasks: McpTaskAccess = unavailableMcpTaskAccess(),
+  /** Whether the wire caller omitted a valid Tasks capability. */
+  missingTasksCapability = false,
+): Promise<McpToolExecution> {
+  const inputs = unwrapInputs(entry, args);
+  if (inputs === invalidInputs) {
+    return { payload: { invalidParams: 'Invalid params: wrapped input must contain exactly one "input" key' } };
+  }
+  const outcome = await entry.invoke(inputs, base, tasks);
+  const payload = toolPayload(entry, outcome, missingTasksCapability);
+  return { payload, outcome };
+}
+
+/** Encodes the shared outcome for compatibility HTTP and local CLI callers. */
+export async function invokeMcpRegisteredTool<Seed extends object>(
+  /** Request ID retained in the compatibility response. */
+  id: McpRequestId,
+  /** Registered declaration selected by name. */
+  entry: McpRegisteredTool<Seed>,
+  /** Arguments from the call envelope. */
+  argumentsValue: Record<string, unknown>,
+  /** Request-scoped invocation state. */
+  base: InvocationBase<Seed>,
+  /** Server identity for compatibility response metadata. */
   serverInfo: McpServerInfo,
-  /** Capability-aware MCP Tasks helper exposed to the tool handler. */
+  /** Compatibility task access. */
   tasks: McpTaskAccess = unavailableMcpTaskAccess(),
   /** Whether the wire caller omitted a valid Tasks capability. */
   missingTasksCapability = false,
 ): Promise<McpRegisteredToolCall> {
-  const rawInputs = unwrapInputs(entry, argumentsValue);
-  if (rawInputs === invalidInputs) {
-    return {
-      response: mcpErrorResponse(id, -32_602, 'Invalid params: wrapped input must contain exactly one "input" key'),
-      stdout: "",
-      stderr: "",
-    };
+  const { outcome, payload } = await executeMcpTool(entry, argumentsValue, base, tasks, missingTasksCapability);
+  let response: McpErrorResponse | McpResultResponse;
+  if ("task" in payload) {
+    try {
+      response = encodeMcpTaskReference(id, payload.task, serverInfo, tasks);
+    } catch (error) {
+      response = encodeMcpResult(id, serializationFailure(error), serverInfo);
+    }
+  } else if ("result" in payload) {
+    response = encodeMcpResult(id, payload.result, serverInfo);
+  } else if ("invalidParams" in payload) {
+    response = mcpErrorResponse(id, -32_602, payload.invalidParams);
+  } else {
+    response = missingMcpCapabilities(id);
   }
-  const outcome = await entry.invoke(rawInputs, base, tasks);
   return {
-    response: encodeCallOutcome(id, entry, outcome, serverInfo, tasks, missingTasksCapability),
-    outcome,
-    stdout: outcome.stdout,
-    stderr: outcome.stderr,
+    response,
+    ...(outcome === undefined ? {} : { outcome }),
+    stdout: outcome?.stdout ?? "",
+    stderr: outcome?.stderr ?? "",
   };
 }
 
@@ -243,110 +288,102 @@ function unwrapInputs(
   return argumentsValue.input;
 }
 
-/** Encodes D2's exact terminal outcome as an MCP-native complete tool result or failure. */
-function encodeCallOutcome(
-  id: McpRequestId,
+/** Converts a terminal outcome into a tool payload without constructing a JSON-RPC response. */
+function toolPayload(
+  /** Tool settings controlling ordinary and rich results. */
   entry: McpRegisteredTool,
+  /** Terminal invocation outcome. */
   outcome: InvocationOutcome<unknown>,
-  serverInfo: McpServerInfo,
-  tasks: McpTaskAccess,
+  /** Whether task capability was absent at the compatibility entrypoint. */
   missingTasksCapability: boolean,
-): McpResultResponse | McpErrorResponse {
+): McpToolPayload {
   if (outcome.kind === "error" && outcome.error instanceof McpTasksRequiredError && missingTasksCapability) {
-    return missingMcpCapabilities(id);
+    return { missingTasks: true };
   }
-  if (outcome.kind !== "ok") return encodeFailure(id, outcome, serverInfo);
+  if (outcome.kind !== "ok") return { result: failureResult(outcome) };
 
   try {
-    if (isMcpTaskReference(outcome.result)) {
-      return encodeMcpTaskReference(id, outcome.result, serverInfo, tasks);
+    if (isMcpTaskReference(outcome.result)) return { task: outcome.result };
+    if (entry.resultMode === "mcp") {
+      const rich = specTypeSchemas.CallToolResult["~standard"].validate(outcome.result);
+      if (rich.issues !== undefined) return { result: toolFailure({ code: "INVALID_OUTPUT", message: "Invalid MCP tool result" }) };
+      if (rich.value.isError !== true && entry.richOutputSchema !== undefined &&
+        !entry.richOutputSchema.safeParse(rich.value.structuredContent).success) {
+        return { result: toolFailure({ code: "INVALID_OUTPUT", message: "Invalid tool structured content" }) };
+      }
+      JSON.stringify(rich.value);
+      return { result: rich.value };
     }
-    const structuredValue = entry.outputWrapped ? { result: outcome.result } : outcome.result;
-    const text = formatContentText(structuredValue);
-    const result: Record<string, unknown> = {
-      content: [{ type: "text", text }],
+    const value = entry.outputWrapped ? { result: outcome.result } : outcome.result;
+    const result = {
+      content: [{ type: "text" as const, text: formatContentText(value) }],
       isError: false,
-      ...(structuredValue === undefined ? {} : { structuredContent: structuredValue }),
+      ...(value === undefined ? {} : { structuredContent: value as Record<string, unknown> }),
     };
     JSON.stringify(result);
-    return encodeMcpResult(id, result, serverInfo);
+    return { result };
   } catch (error) {
-    return encodeToolFailure(
-      id,
-      {
-        code: "SERIALIZATION_ERROR",
-        message: error instanceof Error ? error.message : "Handler result is not JSON serializable",
-      },
-      serverInfo,
-    );
+    return { result: serializationFailure(error) };
   }
 }
 
-/** Converts invalid, denied, and thrown D2 outcomes to MCP tool failures without credential disclosure. */
-function encodeFailure(
-  id: McpRequestId,
+/** Preserves the stable failure code when a result cannot be sent. */
+function serializationFailure(
+  /** Error raised while preparing an invocation result. */
+  error: unknown,
+): CallToolResult {
+  return toolFailure({
+    code: "SERIALIZATION_ERROR",
+    message: error instanceof Error ? error.message : "Handler result is not JSON serializable",
+  });
+}
+
+/** Maps invalid input, denial and handler errors to safe MCP tool failures. */
+function failureResult(
+  /** Terminal Argsbarg failure. */
   outcome: Exclude<InvocationOutcome<unknown>, { readonly kind: "ok" }>,
-  serverInfo: McpServerInfo,
-): McpResultResponse {
+): CallToolResult {
   if (outcome.kind === "denied") {
-    return encodeToolFailure(
-      id,
-      {
-        code: outcome.denial.code,
-        message: outcome.denial.message,
-        ...(outcome.denial.http === undefined ? {} : { http: outcome.denial.http }),
-        ...(outcome.denial.challenge === undefined ? {} : { challenge: outcome.denial.challenge }),
-      },
-      serverInfo,
-    );
+    return toolFailure({
+      code: outcome.denial.code,
+      message: outcome.denial.message,
+      ...(outcome.denial.http === undefined ? {} : { http: outcome.denial.http }),
+      ...(outcome.denial.challenge === undefined ? {} : { challenge: outcome.denial.challenge }),
+    });
   }
   if (outcome.kind === "invalid") {
-    return encodeToolFailure(
-      id,
-      { code: "INVALID_INPUT", message: "Invalid tool arguments", details: outcome.error.issues },
-      serverInfo,
-    );
+    return toolFailure({ code: "INVALID_INPUT", message: "Invalid tool arguments", details: outcome.error.issues });
   }
   if (outcome.error instanceof AppError) {
-    return encodeToolFailure(
-      id,
-      {
-        code: outcome.error.code,
-        message: outcome.error.message,
-        ...(outcome.error.details === undefined ? {} : { details: outcome.error.details }),
-      },
-      serverInfo,
-    );
+    return toolFailure({
+      code: outcome.error.code,
+      message: outcome.error.message,
+      ...(outcome.error.details === undefined ? {} : { details: outcome.error.details }),
+    });
   }
-  return encodeToolFailure(id, { code: "INTERNAL_ERROR", message: "Tool execution failed" }, serverInfo);
+  return toolFailure({ code: "INTERNAL_ERROR", message: "Tool execution failed" });
 }
 
-/** Builds a complete `tools/call` error result; `isError` remains inside a successful JSON-RPC result. */
-function encodeToolFailure(
-  id: McpRequestId,
+/** Builds a tool error payload without exposing an unserializable app error. */
+function toolFailure(
+  /** Public failure details. */
   error: Readonly<Record<string, unknown>>,
-  serverInfo: McpServerInfo,
-): McpResultResponse {
-  const message = String(error.message);
+): CallToolResult {
   const result = {
-    content: [{ type: "text" as const, text: message }],
+    content: [{ type: "text" as const, text: String(error.message) }],
     structuredContent: { error },
     isError: true,
   };
   try {
     JSON.stringify(result);
+    return result;
   } catch {
-    return encodeMcpResult(
-      id,
-      {
-        content: [{ type: "text", text: "Tool execution failed" }],
-        structuredContent: { error: { code: "INTERNAL_ERROR", message: "Tool execution failed" } },
-        isError: true,
-      },
-      serverInfo,
-    );
+    return {
+      content: [{ type: "text", text: "Tool execution failed" }],
+      structuredContent: { error: { code: "INTERNAL_ERROR", message: "Tool execution failed" } },
+      isError: true,
+    };
   }
-  return encodeMcpResult(id, result, serverInfo);
 }
 
 /** Formats a JSON text block while keeping strings unquoted. */

@@ -40,14 +40,14 @@ export interface InvocationScopeState {
   version: number;
   /** Tracks which invocation is running in the current async context. */
   storage: AsyncLocalStorage<InvocationScope>;
-  /** Unpatched stdout writer, for protocol messages that must bypass capture. */
-  rawStdoutWrite: (text: string) => boolean;
+  /** Unpatched stdout writer with Node's write-completion callback for protocol frames. */
+  rawStdoutWrite: (text: string, callback?: (error?: Error | null) => void) => boolean;
   /** When true, stdout writes outside any invocation go to stderr (MCP stdio: stdout is the wire). */
   stdoutOutsideToStderr: boolean;
 }
 
 /** Bumped when {@link InvocationScopeState} changes incompatibly. */
-export const INVOCATION_SCOPE_VERSION = 2;
+export const INVOCATION_SCOPE_VERSION = 3;
 
 /** Global key under which the first argsbarg copy publishes the shared state. */
 const SCOPE_STATE_KEY = Symbol.for("argsbarg.invocation-scope");
@@ -83,7 +83,7 @@ export function invocationScopeState(): InvocationScopeState {
   const state: InvocationScopeState = {
     version: INVOCATION_SCOPE_VERSION,
     storage,
-    rawStdoutWrite: (text) => rawStdoutWrite(text),
+    rawStdoutWrite: (text, callback) => rawStdoutWrite(text, callback),
     stdoutOutsideToStderr: false,
   };
 

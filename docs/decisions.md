@@ -30,17 +30,18 @@ Discovery and dispatch share immutable startup catalogs. REST uses `/api`, JSON-
 
 One shared listener owns HTTP mounts across the configured TCP and Unix socket endpoints. `serve mcp --stdio` uses MCP stdio and opens no listener. Combined MCP transport launches fail before bind.
 
-## Build-time keyed child composition
+## SDK stdio and standalone declarations
 
-`children` snapshots standalone app declarations by exact mount key while the parent app is constructed. Composed CLI, REST, JSON-RPC, and MCP catalogs have deterministic names; each child receives prefix-only environment or header views. Exposure intersects through nested mounts. Collisions and overlapping sibling source prefixes fail at startup.
+The v10 plugin MVP uses the official SDK for MCP `2026-07-28` stdio negotiation,
+discovery and framing. Argsbarg retains its declarative tool APIs and invocation
+context. Apps register guide text explicitly. Native reads and the tool fallback
+use the same catalog and guard. The prior HTTP adapter and one-shot relay provide
+continuity while SDK Streamable HTTP and Tasks are developed separately.
 
-Child guards, operation policy, hooks, and error reporters remain attached. Parent transport admission can seed fresh locals, but parent surface defaults and hooks do not apply to child declarations. Only the parent owns listener, transport, discovery, readiness, and shutdown. Child `run()`/serve methods, lifecycles, OAuth, Tasks, stores, listeners, and packaging are never merged.
-
-Children are same-process declarations, not runtime imports, gateways, federated upstreams, or process-isolation boundaries.
-
-## No compatibility line
-
-The major removes `CommandContext`, `ctx.respond`, raw argv converters, auto-derived HTTP/MCP command tools, the runtime gateway, old server loops, and legacy protocol negotiation. There are no aliases, shims, or migration tooling.
+v9 introduced build-time keyed child composition. v10 retires it across all
+surfaces and rejects the old configuration at construction. Ordinary CLI groups
+and explicitly reused declarations support standalone apps.
+See the [migration guide](use-cases/child-apps.md).
 
 ## Packaging
 

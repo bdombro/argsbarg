@@ -79,9 +79,9 @@ format:
 lint:
     biome check ./src ./scripts
 
-# Check the built MCP Tasks stdio contract without a real client or credentials
-mcp-tasks-smoke: build
-    node --test scripts/mcp-tasks-smoke.test.ts
+# Check the packed MCP plugin with the official modern stdio client
+mcp-plugin-smoke: build
+    node --test scripts/mcp-plugin-smoke.test.ts
 
 # Bump version, test, build, tag, and publish to GitHub + npm
 release bump: test build

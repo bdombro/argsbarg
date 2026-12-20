@@ -2,20 +2,26 @@
 
 Argsbarg MCP plugin template for Cursor and Claude Code marketplaces (Zod schemas, typed commands, in-repo manifests).
 
-## Overview
+## Quick start
 
-`example-agent-plugin` packages an MCP server and agent skills directly for Cursor and Claude Code marketplaces:
+Run the shipped executable with Node 22.18.0 or later on your PATH.
 
-- **Cursor Plugin**: inline MCP configuration runs the committed bundle with `serve mcp --stdio`.
-- **Claude Code Plugin**: inline MCP configuration uses the same v9 stdio launch.
-- **In-repo skills**: `skills/example-agent-plugin/SKILL.md` discovered and loaded by agent platforms.
-- **Committed Node bundle**: `dist/example-agent-plugin.mjs` is self-contained, so a fresh clone runs with no install step. Bundled CommonJS dependencies such as `yaml` can still load Node built-ins. `dist/example-agent-plugin` is the extensionless executable copy consumed by MCP packaging.
-- **MCP Tasks demo**: `taskProbe` uses an app-owned in-memory provider and proves
-  task-capable clients can create and poll work without Argsbarg owning the queue or store.
+```sh
+./dist/example-agent-plugin.mjs render-json '{"message":"hello"}'
+./dist/example-agent-plugin.mjs serve mcp --stdio
+```
+
+Cursor and Claude Code manifests use the same executable and stdio arguments.
+The client needs MCP `2026-07-28` support. Try the `echo` tool with
+`{ "message": "hello" }`. Read `agent-plugin://guide` using `resources/read`,
+or call `mcp_resource_read` with `{ "uri": "agent-plugin://guide" }` and look
+in `structuredContent.text`. The app bundles the guide as a string, so it
+works when the client launches the executable from another directory.
+
+Maintainers develop with Node ≥22.18, npm, esbuild, and [just](https://just.systems).
+The bundle runs without a dependency install.
 
 ## Installation
-
-Requires Node >=20 on the host's PATH. Nothing is installed at startup; stdout contains only MCP messages. Maintainers develop, test, and bundle (esbuild) with Node ≥ 22.18, npm, and [just](https://just.systems); no Bun required.
 
 The in-repo example retains its `argsbarg: file:../..` development dependency. Before distributing a standalone copy, resolve that dependency for the destination repository and regenerate its lockfile; the parent-checkout path is not portable.
 
