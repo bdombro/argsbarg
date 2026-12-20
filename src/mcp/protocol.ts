@@ -6,6 +6,15 @@ This module performs no registry lookup, invocation, transport I/O, or source ac
 /** The sole MCP protocol revision served by the v9 core. */
 export const MCP_PROTOCOL_VERSION = "2026-07-28" as const;
 
+/** Protocol revisions accepted during standard MCP `initialize` negotiation. */
+export const MCP_INITIALIZE_VERSIONS = [
+  MCP_PROTOCOL_VERSION,
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+] as const;
+
 /** Required metadata key carrying the request protocol revision. */
 export const MCP_PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion" as const;
 
@@ -124,6 +133,8 @@ export function decodeMcpRequest(
   input: unknown,
   /** Validates HTTP routing headers after envelope parsing but before version negotiation. */
   checkHeaders?: (method: string, params: Readonly<Record<string, unknown>>) => string | undefined,
+  /** Session-level metadata established by `initialize` on stateful transports such as stdio. */
+  sessionMeta?: McpRequestMeta,
 ): McpDecodeResult {
   let value = input;
   if (typeof input === "string") {
@@ -167,11 +178,27 @@ export function decodeMcpRequest(
   if (id.value === null && (metaValue === undefined || isRecord(metaValue))) {
     return { kind: "request", request: { jsonrpc: "2.0", method: value.method, params } };
   }
+  if (metaValue === undefined && sessionMeta !== undefined) {
+    return {
+      kind: "request",
+      request: {
+        jsonrpc: "2.0",
+        ...(id.value === null ? {} : { id: id.value }),
+        method: value.method,
+        params,
+        meta: sessionMeta,
+      },
+    };
+  }
   if (!isRecord(metaValue) || Array.isArray(metaValue)) {
     return protocolError(id.value, -32_602, "Invalid params: _meta must be an object");
   }
-  const protocolVersion = metaValue[MCP_PROTOCOL_VERSION_KEY];
-  const clientCapabilities = metaValue[MCP_CLIENT_CAPABILITIES_KEY];
+  const hasExplicitVersion = MCP_PROTOCOL_VERSION_KEY in metaValue;
+  const protocolVersion = hasExplicitVersion ? metaValue[MCP_PROTOCOL_VERSION_KEY] : sessionMeta?.protocolVersion;
+  const clientCapabilities =
+    MCP_CLIENT_CAPABILITIES_KEY in metaValue
+      ? metaValue[MCP_CLIENT_CAPABILITIES_KEY]
+      : sessionMeta?.clientCapabilities;
   if (typeof protocolVersion !== "string") {
     return protocolError(id.value, -32_602, "Invalid params: protocol version must be a string");
   }
@@ -194,6 +221,10 @@ export function decodeMcpRequest(
   ) {
     return protocolError(id.value, -32_602, "Invalid params: client info must be an implementation object");
   }
+  const resolvedClientInfo =
+    clientInfoValue !== undefined
+      ? ({ name: clientInfoValue.name, version: clientInfoValue.version } as McpClientInfo)
+      : sessionMeta?.clientInfo;
   const progressToken = metaValue.progressToken;
   if (
     progressToken !== undefined &&
@@ -213,9 +244,7 @@ export function decodeMcpRequest(
       meta: {
         protocolVersion,
         clientCapabilities,
-        ...(clientInfoValue === undefined
-          ? {}
-          : { clientInfo: { name: clientInfoValue.name, version: clientInfoValue.version } as McpClientInfo }),
+        ...(resolvedClientInfo === undefined ? {} : { clientInfo: resolvedClientInfo }),
         ...(progressToken === undefined ? {} : { progressToken }),
       },
     },

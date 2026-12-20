@@ -516,24 +516,50 @@ test("stdio preserves MCP surface denials as native tool errors without HTTP tra
   });
 });
 
-test("rejects legacy discovery without cwd, roots, or initialization side effects", async () => {
+test("supports standard MCP initialize handshake and subsequent calls without _meta while rejecting unsupported methods", async () => {
   const registry = createMcpRegistry([tool("echo", ({ inputs }) => inputs.value)]);
   const output = captureOutput();
   const input = Readable.from([
-    `${JSON.stringify({ jsonrpc: "2.0", id: "init", method: "initialize" })}\n`,
-    `${JSON.stringify(request("roots", "roots/list"))}\n`,
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: "init",
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "vscode-copilot", version: "1.0.0" },
+      },
+    })}\n`,
     `${JSON.stringify(notification("notifications/initialized"))}\n`,
+    `${JSON.stringify({ jsonrpc: "2.0", id: "list", method: "tools/list", params: {} })}\n`,
+    `${JSON.stringify({ jsonrpc: "2.0", id: "call", method: "tools/call", params: { name: "echo", arguments: { value: "hi" } } })}\n`,
+    `${JSON.stringify(request("roots", "roots/list"))}\n`,
   ]);
 
   await serveMcpStdio({
     registry,
     serverInfo: SERVER_INFO,
+    instructions: "Stdio instructions.",
     stdin: input,
     stdout: output.stream,
     createSeedLocals: () => ({ caller: "fixture" }),
   });
 
-  assert.equal((messagesById(output.messages, "init")[0] as { error: { code: number } }).error.code, -32_022);
+  assert.deepEqual(messagesById(output.messages, "init")[0], {
+    jsonrpc: "2.0",
+    id: "init",
+    result: {
+      protocolVersion: "2025-06-18",
+      capabilities: { tools: {} },
+      serverInfo: SERVER_INFO,
+      instructions: "Stdio instructions.",
+    },
+  });
+  assert.equal((messagesById(output.messages, "list")[0] as { result: { tools: unknown[] } }).result.tools.length, 1);
+  assert.equal(
+    (messagesById(output.messages, "call")[0] as { result: { content: { text: string }[] } }).result.content[0].text,
+    "hi",
+  );
   assert.equal((messagesById(output.messages, "roots")[0] as { error: { code: number } }).error.code, -32_601);
   assert.equal(
     output.messages.some((message) => JSON.stringify(message).includes("roots/list")),

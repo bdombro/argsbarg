@@ -54,17 +54,11 @@ The package has one public entry point: `src/index.ts`. Cross-module `src/` impo
 
 ## Templates
 
-`examples/cli`, `examples/api`, `examples/agent-plugin`, and `examples/homebrew` are copy templates or distribution examples. CLI and API must keep completion, version, REST, and MCP enabled.
+`examples/cli`, `examples/api`, `examples/agent-plugin`, and `examples/homebrew` are copy templates or distribution examples. Keep each example focused on its use case and cover opt-in capabilities in the appropriate template or test.
 
 The package ships `skills/argsbarg-bootstrap/` for intent-first new-app creation and `skills/argsbarg-upsert/` for changes to existing or external apps. Every template contains an identical copy of the upsert skill; the template-specific operation skill remains separate. Keep the copies identical and verify `argsbarg create` includes both app-specific and shared skills.
 
-After framework, capability, or schema-guide changes:
-
-```bash
-just example-full-check
-just examples-test
-just test
-```
+Use `just example-full-check` for scaffold changes, `just examples-test` for template behavior, and the affected framework tests for runtime changes.
 
 Refresh installed template copies with `just examples-install` when validating declaration changes against packaged types.
 

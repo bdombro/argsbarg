@@ -6,18 +6,22 @@ It owns framing, raw protocol writes, request cancellation, progress, and concur
 import type { Readable, Writable } from "node:stream";
 import type { InvocationBase, NameView } from "../core/invocation.ts";
 import { invocationScopeState } from "../runtime/invocation-scope.ts";
-import { dispatchMcpRequestDetailed } from "./dispatcher.ts";
+import { dispatchMcpRequestDetailed, MCP_CAPABILITIES } from "./dispatcher.ts";
 import {
   decodeMcpRequest,
   isMcpTaskMethod,
+  MCP_INITIALIZE_VERSIONS,
+  MCP_PROTOCOL_VERSION,
+  type McpClientInfo,
   type McpRequest,
   type McpRequestId,
+  type McpRequestMeta,
   type McpServerInfo,
   mcpErrorResponse,
 } from "./protocol.ts";
 import type { McpRegistry } from "./registry.ts";
 import { deliverTaskSubscription } from "./task-subscriptions.ts";
-import type { McpTaskRuntime } from "./tasks.ts";
+import { MCP_TASKS_EXTENSION, type McpTaskRuntime } from "./tasks.ts";
 
 /** Typed request-local progress control supplied in MCP seed locals. */
 export interface McpProgressLocals {
@@ -74,6 +78,7 @@ export async function serveMcpStdio<Seed extends object>(options: McpStdioOption
   const active = new Map<McpRequestId, ActiveRequest>();
   const running = new Set<Promise<void>>();
   const subscriptionShutdown = new AbortController();
+  let sessionMeta: McpRequestMeta | undefined;
   let buffer = "";
   let loopFailure: unknown;
   let rejectFailure: (error: unknown) => void = () => {};
@@ -228,12 +233,55 @@ export async function serveMcpStdio<Seed extends object>(options: McpStdioOption
       }
       return;
     }
-    const decoded = decodeMcpRequest(line);
+    const decoded = decodeMcpRequest(line, undefined, sessionMeta);
     if (decoded.kind === "error") {
       writer.enqueue(decoded.response);
       return;
     }
     const { request } = decoded;
+    if (request.method === "initialize") {
+      if (request.id === undefined) return;
+      const requestedVersion =
+        typeof request.params.protocolVersion === "string" ? request.params.protocolVersion : undefined;
+      const negotiatedVersion =
+        requestedVersion !== undefined &&
+        (MCP_INITIALIZE_VERSIONS as readonly string[]).includes(requestedVersion)
+          ? requestedVersion
+          : "2025-06-18";
+      const capabilities =
+        isRecord(request.params.capabilities) && !Array.isArray(request.params.capabilities)
+          ? request.params.capabilities
+          : {};
+      const rawClientInfo = request.params.clientInfo;
+      const clientInfo: McpClientInfo | undefined =
+        isRecord(rawClientInfo) &&
+        typeof rawClientInfo.name === "string" &&
+        typeof rawClientInfo.version === "string"
+          ? { name: rawClientInfo.name, version: rawClientInfo.version }
+          : undefined;
+      sessionMeta = {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        clientCapabilities: capabilities,
+        ...(clientInfo === undefined ? {} : { clientInfo }),
+      };
+      writer.enqueue({
+        jsonrpc: "2.0",
+        id: request.id,
+        result: {
+          protocolVersion: negotiatedVersion,
+          capabilities:
+            options.tasks === undefined
+              ? MCP_CAPABILITIES
+              : Object.freeze({
+                  ...MCP_CAPABILITIES,
+                  extensions: Object.freeze({ [MCP_TASKS_EXTENSION]: Object.freeze({}) }),
+                }),
+          serverInfo: options.serverInfo,
+          ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
+        },
+      });
+      return;
+    }
     startRequest(request);
   }
 

@@ -2,8 +2,67 @@
 
 The existing Argsbarg thread now has a separate v9 implementation plan. B0 is a bootstrap handoff; the lead accepts it, merges independent evidence and owns dispatch.
 
+## Planned follow-up
+
+- [Argsbarg v10 workflow](../../plans/argsbarg-v10/workflow.md): M1 pinned
+  `design-r6`. The [modern public SDK checklist](../../plans/argsbarg-v10/sdk-capabilities.md)
+  cover client and server; every required row gates release and legacy is inventory only.
+  Working Tasks polling/push on both transports also gate release;
+  the pinned MCP `2026-07-28` profile has the narrow D5 listen error exception.
+  M2 can read public sources and run a disposable local SDK experiment, with
+  pinned official npm dependencies if needed. No v10 swarm execution, repo install, fork, paid/live host run
+  or product edits authorized. This work does not close the open v9 host checks.
+  Active local branch `v10` starts at fixture pin `d6818a0`. The [draft catalog](../../plans/argsbarg-v10/requirements.md)
+  remains unverified against v10. The [E1a receipt](../../plans/argsbarg-v10/research.md#e1a-released-sdk-feasibility)
+  ruled out the stock entries on both transports. The authorized [E1b probe](../../plans/argsbarg-v10/research.md#e1b-unmodified-listen-pr-feasibility)
+  confirmed synthetic push on both transports at the unmodified PR pin, not
+  protocol conformance. The missing-capability error is a documented deviation,
+  and v10 push does not invoke or require `mcp.guard`. Apps own push access and
+  tools/polling keep their guards. Neither listen gap blocks v10; actual app
+  integration and packaging are unverified. The [provider spike](../../plans/argsbarg-v10/research.md#e1c-app-shaped-provider-lifecycle)
+  delivered events on both transports but left one watcher per provider on stdio.
+  [Two upstream comments](../../plans/argsbarg-v10/research.md#draft-upstream-comments)
+  are drafted, not posted. No extension without upstream agreement and separate
+  product-owner authorization. The [clause ledger](../../plans/argsbarg-v10/tasks-conformance.md#candidate-evidence-ledger)
+  tracks HTTP SSE and stdio evidence separately. The SDK checklist tracks
+  implementation completion, not publication. [Delivery](../../plans/argsbarg-v10/delivery-spec.md),
+  [architecture and previews](../../plans/argsbarg-v10/interfaces.md),
+  and [named tests](../../plans/argsbarg-v10/capability-tests.md) define the
+  implementation path without routine approval checkpoints. The
+  [mixed-tool probe](../../plans/argsbarg-v10/research.md#e1d-mixed-native-tool-registrations)
+  proved coexistence with a task handle only when the task tool lacks an ordinary
+  output schema. The product owner selected SDK-only Tasks exposure; first-party
+  gap-filling is out of scope for this plan. All consumer MCP access goes
+  through Argsbarg; direct SDK previews are superseded. Keep declarative tool
+  authoring, prefer SDK behavior, and review consequential v9 differences.
+  Remove keyed child app
+  composition across all surfaces; do not revive the runtime gateway.
+  Keep local `mcp call` and one-shot `--relay`.
+  v10 does not guarantee continuity for v9-issued handles or require a drain.
+  Other consumer interfaces and migrations remain open.
+  No required capability
+  has passed on a candidate yet. The [v9 security guide](../../../docs/security.md)
+  exists in `1136775`; update it for v10 under R-U03. Do not start M4.
+
+- [MCP Tasks push and v9 closeout](plans/2026.11.21%20-%20MCP%20Tasks%20push%20and%20v9%20closeout.md):
+  Phase 1 released on [GitHub](https://github.com/bdombro/argsbarg/releases/tag/v9.2.0)
+  and [npm](https://www.npmjs.com/package/argsbarg/v/9.2.0) as v9.2.0
+  (`789eab4`). It includes Tasks push, polling hardening, the agreed shared Origin
+  policy, and strict MCP headers. Phase 2 listener, relay, and docs changes shipped
+  in [v9.3.0](https://github.com/bdombro/argsbarg/releases/tag/v9.3.0) (`bba9ae0`).
+  The [live checklist](reports/2026.11.21%20-%20v9%20closeout%20checklist.md)
+  records the Copilot CLI 1.0.88 stdio smoke: discovery, listing, and a tool call
+  passed on MCP `2026-07-28`; the host did not declare Tasks. Four closeout rows
+  remain unverified. See the
+  [v10 handoff](plans/2026.11.21%20-%20MCP%20Tasks%20push%20and%20v9%20closeout.md#out-of-scope-for-v9-and-handoff-to-v10)
+  for deferred OAuth, upstream sign-in, broader interoperability, and Tasks
+  parity during the SDK migration.
+
 ## Completed plans
 
+- [MCP Tasks polling gaps](plans/2026.11.21%20-%20Close%20MCP%20Tasks%20polling%20gaps.md):
+  implemented and locally verified; released in v9.2.0. The checklist records
+  the verification and exclusions.
 - [v9 implementation](plans/v9-implementation/map.md): completed and released as
   `argsbarg@9.0.0` from commit `89fdf1d`, tag `v9.0.0`.
 
@@ -30,7 +89,9 @@ The user authorized the following workflow (2026-11-19 UTC):
 - Commit and push: authorized. Tag, version bump, publish, release or deploy: initially no;
   the user later explicitly requested the v9 release, which completed at task 106.
 - Installs: authorized after an actual missing-dependency failure; do not install speculatively. No privileged changes or outside services.
-- CI and host smoke tests: no. Local, target-specific validation only under explicit task contracts. Live harness/issuer evidence required by the design remains unverified, not waived or a reason to run out-of-scope checks.
+- CI and host smoke tests were originally excluded. The later “do smoke test”
+  request authorized one isolated Copilot CLI stdio run under a 30-credit cap.
+  Other hosts, transports, and live issuer checks were not authorized.
 - Source work: B0 has none. Lead may assign in-scope local edits after applicable decision, instruction and refinement gates. No scope or permission expansion without authorization.
 
 ## Boundaries

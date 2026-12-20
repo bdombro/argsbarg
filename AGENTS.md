@@ -1,9 +1,15 @@
 # argsbarg
 
-Always include in context before answering or making changes in this repository:
+## Primary goal
 
-- [`README.md`](README.md)
-- [`docs/*`](docs/)
+Make MCP easier and get out of the way. Least friction by default.
+
+- Make a minimal MCP server easy to ship. Don't disable working features or require extra setup for optional policy. Show the minimal path first in docs and examples.
+- Prefer the official SDK's public APIs and native behavior. Don't make apps wait for an Argsbarg wrapper, duplicate validation the SDK already does, or add a restriction without a concrete reason tied to interoperability or correctness.
+- Leave access and deployment policy to the app. Don't block a working feature because an optional Argsbarg policy hook is unavailable. Preserve required wire checks and framework guarantees such as request isolation and correct routing. Document compatibility breaks and spec deviations; don't claim conformance where it hasn't been verified.
+- Keep hardening opt-in. Prefer deployment recipes that show apps how to use their existing controls over adding presets or a strict mode.
+
+Use [`README.md`](README.md) and the relevant pages in [`docs/`](docs/) for context.
 
 ## Versioning
 
@@ -12,6 +18,7 @@ Always include in context before answering or making changes in this repository:
 ## Code quality
 
 - Changes must be summarized in CHANGELOG.md under the UNRELEASED section
+- When a change affects security behavior, defaults, or what apps and operators are responsible for, update `docs/security.md` in the same change.
 - JSDocs: Types, interfaces, functions (exported **and** module-private), objects, object properties, classes, class properties, module-level constants, and not test `describe`/`test` blocks must have a very human-readable JSDoc directly above the symbol. No exceptions in `src/**` or `scripts/**`. When adding JSDoc to functions, favor putting a JSDoc on each arg instead of using `@param`. Skip comments on short test callbacks and pure re-export files.
 - All files should start with a `/* {multi-line description} */` of why the file exists and what it does.
 - All imports must be ordered alphabetically by their source module path (the `from` clause).
@@ -25,11 +32,7 @@ Always include in context before answering or making changes in this repository:
 
 ## Examples sync
 
-When changing argsbarg **builtins**, **capabilities**, or **schemagen documentation**:
-
-1. Update **`examples/cli/`** and **`examples/api/`** so they still enable every capability (`completion`, `version`, `mcp`, `http`).
-2. Run **`just example-full-check`** from the argsbarg repo root (`create --check` for every template), and **`just examples-test`** for the templates' own suites.
-3. Run **`just test`** — includes `src/runtime/template-capabilities.test.ts`.
+When changing builtins, capabilities, or schemagen, update the examples that demonstrate the affected behavior. Keep coverage for opt-in capabilities in the appropriate templates or tests; don't require every example to enable them. Use `just example-full-check` for scaffold changes, `just examples-test` for template behavior, and the affected framework tests for runtime changes.
 
 Do not duplicate framework docs here — see [`docs/cli-program.md`](docs/cli-program.md) and consumer [`AGENTS.md`](examples/api/AGENTS.md).
 

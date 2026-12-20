@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Planning:** v10 does not guarantee compatibility with v9-issued task handles or require a drain before upgrading. Document the limitation.
+- **Planning:** v10 keeps declarative tools through Argsbarg and prefers SDK behavior internally over exact v9 parity. Keep local `mcp call` and one-shot `--relay`. Remove keyed child-app composition from all surfaces; no runtime gateway.
+- **Planning:** a disposable probe verified that guarded declarative tools and direct SDK registrations can share an SDK server over HTTP and stdio. The public API and v9 compatibility scope remain open.
+
+- **Planning:** v10 will expose modern public SDK capabilities, including available Tasks APIs, without first-party Tasks gap-filling in the current plan. The capability checklist tracks implementation and verification, not publication. Existing task handle migration and other v9 MCP changes remain undecided.
+
+- **Planning:** the first packed-consumer fixture starts with a tool declared through Argsbarg; add the Tasks cases supported by the adopted SDK. The provider spike confirmed HTTP cleanup but left active watchers on stdio in the tested wiring.
+
 - **Development:** add an opt-in, repo-only stdio smoke test for the built MCP Tasks fallback, progress, and completion behavior.
+- **Planning:** if v10 includes native Tasks push, it won't invoke or require `mcp.guard`; apps own push access. The missing `2026-07-28` capability error for `subscriptions/listen` is a narrow documented exception; tool and polling guard migration is a separate decision. Update the existing security guide with v10 migration and deployment guidance.
+- **Development:** make least friction the MCP default in `AGENTS.md`, favor documented opt-in hardening over presets, require security-related changes to update `docs/security.md`, and replace blanket example requirements with focused coverage.
 - **Docs:** add the v9 security guide covering local and hosted MCP, durable Tasks, and app-owned access policy.
 
 ## [9.3.0] - 2026-11-21
