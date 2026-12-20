@@ -1,0 +1,2246 @@
+diff --git a/.changeset/listen-extensions.md b/.changeset/listen-extensions.md
+new file mode 100644
+index 0000000..636466a
+--- /dev/null
++++ b/.changeset/listen-extensions.md
+@@ -0,0 +1,14 @@
++---
++'@modelcontextprotocol/server': minor
++---
++
++`createMcpHandler` and `serveStdio` accept `listenExtensions`, so an extension can honor its own fields of the `subscriptions/listen` filter (for example the Tasks extension's `taskIds`) and deliver its notifications on listen streams, while the entry keeps owning ack-first, subscription-ID stamping, keepalive, subscription limits and teardown.
++
++- A `ListenExtension` declares its notification `methods`, `honor(requested, capabilities, context)` returning the fields it honors from the raw requested filter, `accepts(honored, event)`, and an optional `validate(requested)` that rejects a malformed field with `-32602`.
++- The core filter is honored first against the server's capabilities; an extension cannot add a core field.
++- Use the listen request, original HTTP request and abort signal in `ListenContext` for asynchronous authorization. Throw a `ProtocolError` to reject the listen before acknowledgment (HTTP 400). Register a per-subscription producer with `context.onStart` to start after acknowledgment and release it on teardown.
++- With listen extensions configured, an empty stdio acknowledgment is followed by a completion result. Active stdio subscription IDs cannot be reused until canceled or completed.
++- If `honor()` throws another error, the ack and the subscription record both leave out that extension's fields, the error is reported through `onerror`, and the core subscription is served as usual.
++- `ServerEvent` gains `{ kind: 'extension'; method; params? }`, published with `handler.notify.extension(method, params)`. On `serveStdio`, an instance's notification whose method an extension declares is routed per subscription and dropped when none accepts it.
++
++The new exported types are `ListenExtension`, `ListenContext` and `ExtensionServerEvent`. `ServerNotifier` gains `extension()`; code that implements `ServerNotifier` itself must add it.
+diff --git a/.changeset/listen-shutdown.md b/.changeset/listen-shutdown.md
+new file mode 100644
+index 0000000..d029ebc
+--- /dev/null
++++ b/.changeset/listen-shutdown.md
+@@ -0,0 +1,10 @@
++---
++'@modelcontextprotocol/server': minor
++'@modelcontextprotocol/client': patch
++---
++
++During orderly shutdown, `createMcpHandler` and `serveStdio` now send `notifications/cancelled` for each live subscription followed by a `resultType: 'complete'` response. Both frames carry the original listen request ID. Client disconnects and client cancellations still end delivery silently.
++
++Pass `subscriptionShutdown: controller.signal` to `createMcpHandler` and call `controller.abort()` to end subscriptions while other requests drain. New listens receive HTTP 503. Call `handler.close()` after the remaining requests finish.
++
++`Client.listen()` now reports a cancellation with a matching subscription ID stamp as a graceful close and accepts the subsequent completion. An unstamped cancellation still reports a remote close.
+diff --git a/.changeset/listen-task-ack.md b/.changeset/listen-task-ack.md
+new file mode 100644
+index 0000000..e6b295e
+--- /dev/null
++++ b/.changeset/listen-task-ack.md
+@@ -0,0 +1,5 @@
++---
++'@modelcontextprotocol/client': patch
++---
++
++`Client.listen` accepts the Tasks extension's optional `taskIds` through the exported `ListenFilter` type. `McpSubscription.honoredFilter.taskIds` contains the IDs the server acknowledged from that listen's request, and is absent when the acknowledgment accepts none.
+diff --git a/docs/clients/subscriptions.md b/docs/clients/subscriptions.md
+index e651cd2..56040e9 100644
+--- a/docs/clients/subscriptions.md
++++ b/docs/clients/subscriptions.md
+@@ -29,7 +29,9 @@ console.log('Server honored:', subscription.honoredFilter);
+ Server honored: { toolsListChanged: true, resourceSubscriptions: [ 'config://app' ] }
+ ```
+ 
+-The server narrows the filter to its advertised capabilities — `resourceSubscriptions` survives only when it advertises `resources: { subscribe: true }`, and each list-change field only when the matching `listChanged` capability is set. The four filter fields are `toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, and `resourceSubscriptions` (an array of resource URIs).
++The server narrows the filter to its advertised capabilities — `resourceSubscriptions` survives only when it advertises `resources: { subscribe: true }`, and each list-change field only when the matching `listChanged` capability is set. The four core filter fields are `toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, and `resourceSubscriptions` (an array of resource URIs).
++
++For servers that support Tasks notifications over listen streams, `ListenFilter` also accepts `taskIds`. After `await client.listen({ taskIds })`, `subscription.honoredFilter.taskIds` contains the requested IDs that the server acknowledged. The field is absent if the server acknowledges none.
+ 
+ ## Handle the notifications
+ 
+diff --git a/docs/servers/notifications.md b/docs/servers/notifications.md
+index 0d9fc16..d15da90 100644
+--- a/docs/servers/notifications.md
++++ b/docs/servers/notifications.md
+@@ -104,6 +104,16 @@ The in-memory bus never leaves the process, so one process needs nothing more. R
+ 
+ When forwarding another server's notifications, include their params on the event: `bus.publish({ kind: 'tools_list_changed', params: notification.params })`. The router preserves custom `_meta` and extension params while replacing the subscription ID with the receiving stream's ID. For `resource_updated`, the event's `uri` controls both filtering and the delivered URI.
+ 
++## Deliver extension notifications on listen streams
++
++Pass a `ListenExtension` in the `listenExtensions` option of `createMcpHandler` or `serveStdio`. Declare the notification `methods` the extension delivers. Use the optional `validate(requested)` to return a message rejecting a malformed filter with `-32602`.
++
++The entry calls `honor(requested, capabilities, context)` before acknowledgment. It passes the raw requested filter, the server's advertised capabilities, and the context for this listen. Use `context.request` to read the current JSON-RPC envelope and `context.requestInfo` for the original HTTP request. Stdio omits `requestInfo`. Authorization can be asynchronous. Return only the filter fields the caller may receive, or throw a `ProtocolError` to reject the whole request with its code, message and data (HTTP 400). Other exceptions from `honor` go to `onerror` and omit that extension's fields. An extension cannot change the core filter.
++
++For events scoped to one caller, register a producer during `honor` with `context.onStart(send => { ... })`. It starts only after the entry acknowledges at least one of the extension's fields. Call `send({ kind: 'extension', method, params })` to deliver an event to this subscription. The entry checks `accepts(honored, event)` and stamps the subscription ID. Return a cleanup function from the producer or use `context.signal` for cancellation, including cancellation during authorization. If no fields are honored at all, HTTP and stdio with `listenExtensions` configured send the empty acknowledgment and then complete the listen.
++
++For events shared by all matching subscriptions, use `handler.notify.extension(method, params)` on HTTP or `server.server.notification({ method, params })` on modern stdio. The entry delivers the event to every subscription whose extension accepts it. Only use this path when the filter alone is sufficient to determine the audience.
++
+ ## Recap
+ 
+ - `sendToolListChanged()`, `sendPromptListChanged()`, and `sendResourceListChanged()` push a list-changed notification to connected clients.
+@@ -111,3 +121,4 @@ When forwarding another server's notifications, include their params on the even
+ - `McpServer` advertises `listChanged` as you register; only the low-level `Server` declares it up front.
+ - Behind `createMcpHandler`, publish through `handler.notify`; delivery reaches every open subscription stream that opted in.
+ - One process needs no `bus`; more than one shares a `ServerEventBus`.
++- `listenExtensions` lets an extension honor its own filter fields and deliver its notifications on listen streams.
+diff --git a/packages/client/src/client/client.ts b/packages/client/src/client/client.ts
+index 1f1b212..657305b 100644
+--- a/packages/client/src/client/client.ts
++++ b/packages/client/src/client/client.ts
+@@ -86,6 +86,7 @@ import {
+     SUBSCRIPTION_ID_META_KEY,
+     SUPPORTED_MODERN_PROTOCOL_VERSIONS
+ } from '@modelcontextprotocol/core-internal';
++import * as z from 'zod/v4';
+ 
+ import { currentEpoch, tokenTrackerOf } from './authEpoch';
+ import type { ClientExtension } from './extension';
+@@ -518,6 +519,15 @@ export const clientInternals: {
+     callToolSteps: (client, params, options, send) => client['_callToolSteps'](params, options, send)
+ };
+ 
++/** The Tasks extension's filter field in a subscription acknowledgment. */
++const TaskIdsSchema = z.array(z.string());
++
++/** The core listen filter with the Tasks extension's optional filter field. */
++export interface ListenFilter extends SubscriptionFilter {
++    /** Receive `notifications/tasks` for these task IDs on a server that honors the field. */
++    taskIds?: readonly string[];
++}
++
+ /**
+  * A handle to an open `subscriptions/listen` stream (protocol revision
+  * 2026-07-28). Change notifications delivered on the stream dispatch to the
+@@ -528,7 +538,7 @@ export interface McpSubscription {
+      * The subset of the requested filter the server agreed to honor (from
+      * `notifications/subscriptions/acknowledged`).
+      */
+-    readonly honoredFilter: SubscriptionFilter;
++    readonly honoredFilter: ListenFilter;
+     /**
+      * Tears the subscription down. Idempotent. Aborts the listen request's
+      * stream (where the transport supports it) AND sends
+@@ -542,17 +552,18 @@ export interface McpSubscription {
+      *
+      * - `'local'` — you called {@linkcode close} (or aborted the
+      *   `RequestOptions.signal` you passed to `listen()`).
+-     * - `'graceful'` — the server ended the subscription deliberately by
+-     *   sending the empty `subscriptions/listen` response (e.g. on shutdown).
+-     * - `'remote'` — the stream ended without a response, or the transport
+-     *   dropped — an unexpected disconnect. Re-listen if you still want
+-     *   events.
++     * - `'graceful'` — the server sent a completion result or a cancellation
++     *   stamped with the matching subscription ID (e.g. on shutdown).
++     * - `'remote'` — the server sent an unstamped cancellation, the stream
++     *   ended unexpectedly or the transport dropped.
+      */
+     readonly closed: Promise<'local' | 'graceful' | 'remote'>;
+ }
+ 
+ /** @internal */
+ interface ListenStateEntry {
++    /** Task IDs sent on this listen, used to narrow the server's acknowledgment. */
++    requestedTaskIds?: ReadonlySet<string>;
+     /**
+      * The single funnel for the per-listen `opening → open → closed` state
+      * machine. Every transport-level feed source — the `_onnotification` /
+@@ -560,7 +571,7 @@ interface ListenStateEntry {
+      * failure, ack timeout, caller-signal abort, `_resetConnectionState` —
+      * routes through it.
+      */
+-    settle: (outcome: { ack: SubscriptionFilter } | { cause: 'local' | 'graceful' | 'remote'; error?: Error }) => void;
++    settle: (outcome: { ack: ListenFilter } | { cause: 'local' | 'graceful' | 'remote'; error?: Error }) => void;
+ }
+ 
+ /**
+@@ -2074,7 +2085,7 @@ export class Client extends Protocol<ClientContext> {
+      * `resources/subscribe` and `ClientOptions.listChanged` (the legacy
+      * unsolicited delivery model still applies there); no transparent shim.
+      */
+-    async listen(filter: SubscriptionFilter, options?: RequestOptions): Promise<McpSubscription> {
++    async listen(filter: ListenFilter, options?: RequestOptions): Promise<McpSubscription> {
+         // Connectivity is checked first so a closed instance rejects with
+         // NotConnected (no setup or ack timer is started); after close(),
+         // `_resetConnectionState` has also cleared the negotiated era, so the
+@@ -2121,9 +2132,9 @@ export class Client extends Protocol<ClientContext> {
+         let state: 'opening' | 'open' | 'closed' = 'opening';
+         let ackTimer: ReturnType<typeof setTimeout> | undefined;
+         let onCallerAbort: (() => void) | undefined;
+-        let resolveOpening!: (honored: SubscriptionFilter) => void;
++        let resolveOpening!: (honored: ListenFilter) => void;
+         let rejectOpening!: (error: Error) => void;
+-        const opening = new Promise<SubscriptionFilter>((resolve, reject) => {
++        const opening = new Promise<ListenFilter>((resolve, reject) => {
+             resolveOpening = resolve;
+             rejectOpening = reject;
+         });
+@@ -2136,7 +2147,7 @@ export class Client extends Protocol<ClientContext> {
+             resolveClosed = resolve;
+         });
+ 
+-        const settle = (outcome: { ack: SubscriptionFilter } | { cause: 'local' | 'graceful' | 'remote'; error?: Error }): void => {
++        const settle = (outcome: { ack: ListenFilter } | { cause: 'local' | 'graceful' | 'remote'; error?: Error }): void => {
+             if (state === 'closed') return;
+             const wasOpening = state === 'opening';
+             if (ackTimer !== undefined) {
+@@ -2194,7 +2205,9 @@ export class Client extends Protocol<ClientContext> {
+         // The per-subscription state is registered BEFORE the request is sent
+         // so a synchronously-delivered ack (an in-process transport) cannot
+         // race the registration.
+-        this._listenState.set(listenId, { settle });
++        const taskIds = Array.isArray(filter.taskIds) ? [...filter.taskIds] : undefined;
++        const notifications = taskIds === undefined ? filter : { ...filter, taskIds };
++        this._listenState.set(listenId, { settle, requestedTaskIds: taskIds === undefined ? undefined : new Set(taskIds) });
+ 
+         const ackTimeout = options?.timeout ?? DEFAULT_REQUEST_TIMEOUT_MSEC;
+         ackTimer = setTimeout(() => {
+@@ -2232,7 +2245,7 @@ export class Client extends Protocol<ClientContext> {
+             jsonrpc: '2.0',
+             id: listenId,
+             method: 'subscriptions/listen',
+-            params: { _meta: { ...this._outboundMetaEnvelope() }, notifications: filter }
++            params: { _meta: { ...this._outboundMetaEnvelope() }, notifications }
+         };
+         // The send is NOT serially awaited: `opening` must be the promise
+         // listen() suspends on so that a settle() firing while the send is
+@@ -2425,7 +2438,18 @@ export class Client extends Protocol<ClientContext> {
+                 // vocabulary): a malformed honored filter still settles the
+                 // listen — `{}` means "nothing honored".
+                 const honored = this._wireCodec().validateNotification('notifications/subscriptions/acknowledged', raw);
+-                entry.settle({ ack: honored.ok ? honored.value.params.notifications : {} });
++                const ack: ListenFilter = honored.ok ? honored.value.params.notifications : {};
++                const requestedTaskIds = entry.requestedTaskIds;
++                if (honored.ok && requestedTaskIds?.size) {
++                    // The core codec strips extension fields. Validate Tasks separately and keep the IDs requested on this listen.
++                    const rawFilter = params?.notifications as { taskIds?: unknown };
++                    const taskIds = TaskIdsSchema.safeParse(Object.hasOwn(rawFilter, 'taskIds') ? rawFilter.taskIds : undefined);
++                    if (taskIds.success) {
++                        const acceptedIds = taskIds.data.filter(id => requestedTaskIds.has(id));
++                        if (acceptedIds.length > 0) ack.taskIds = acceptedIds;
++                    }
++                }
++                entry.settle({ ack });
+                 return;
+             }
+         }
+@@ -2433,12 +2457,11 @@ export class Client extends Protocol<ClientContext> {
+             const cancelledId = (raw.params as { requestId?: unknown } | undefined)?.requestId;
+             const entry = typeof cancelledId === 'string' ? this._listenState.get(cancelledId) : undefined;
+             if (entry !== undefined) {
+-                // Handles BOTH the pre-ack and post-ack server-side cancel:
+-                // while opening, settle rejects the pending listen() promise;
+-                // once open, settle transitions to closed and `closed` resolves
+-                // 'remote' so the consumer can observe the server-initiated
+-                // close.
+-                entry.settle({ cause: 'remote', error: new Error('subscriptions/listen: server cancelled the subscription') });
++                // A stamped cancellation signals orderly shutdown. Aborting the HTTP reader can hide the following result.
++                entry.settle({
++                    cause: streamId === cancelledId ? 'graceful' : 'remote',
++                    error: new Error('subscriptions/listen: server cancelled the subscription')
++                });
+                 return;
+             }
+         }
+@@ -2494,6 +2517,17 @@ export class Client extends Protocol<ClientContext> {
+             }
+             return;
+         }
++        // A shared transport may deliver the completion after cancellation. Check issued IDs without retaining closed listens.
++        if (
++            typeof id === 'string' &&
++            /^listen:(?:0|[1-9]\d*)$/.test(id) &&
++            Number(id.slice(7)) < this._nextListenId &&
++            !isJSONRPCErrorResponse(response) &&
++            response.result.resultType === 'complete' &&
++            response.result._meta?.[SUBSCRIPTION_ID_META_KEY] === id
++        ) {
++            return;
++        }
+         super._onresponse(response);
+     }
+ 
+diff --git a/packages/client/src/index.ts b/packages/client/src/index.ts
+index dc51fa8..5f6d400 100644
+--- a/packages/client/src/index.ts
++++ b/packages/client/src/index.ts
+@@ -67,7 +67,14 @@ export {
+     PrivateKeyJwtProvider,
+     StaticPrivateKeyJwtProvider
+ } from './client/authExtensions';
+-export type { CacheableRequestOptions, CallToolRequestOptions, ClientOptions, ConnectOptions, McpSubscription } from './client/client';
++export type {
++    CacheableRequestOptions,
++    CallToolRequestOptions,
++    ClientOptions,
++    ConnectOptions,
++    ListenFilter,
++    McpSubscription
++} from './client/client';
+ export { Client } from './client/client';
+ export { getSupportedElicitationModes } from './client/client';
+ export type { DiscoverAndRequestJwtAuthGrantOptions, JwtAuthGrantResult, RequestJwtAuthGrantOptions } from './client/crossAppAccess';
+diff --git a/packages/client/test/client/listen.test.ts b/packages/client/test/client/listen.test.ts
+index acc8e33..a1d276d 100644
+--- a/packages/client/test/client/listen.test.ts
++++ b/packages/client/test/client/listen.test.ts
+@@ -6,7 +6,7 @@
+  * server-side cancel, and ClientOptions.listChanged auto-open on a modern
+  * connection.
+  */
+-import type { JSONRPCMessage, JSONRPCNotification } from '@modelcontextprotocol/core-internal';
++import type { JSONRPCMessage, JSONRPCNotification, JSONRPCRequest } from '@modelcontextprotocol/core-internal';
+ import {
+     InMemoryTransport,
+     LATEST_PROTOCOL_VERSION,
+@@ -138,6 +138,40 @@ describe('Client.listen()', () => {
+         await client.close();
+     });
+ 
++    it.each([
++        {
++            name: 'keeps the acknowledged subset alongside the core filter',
++            acknowledged: { taskIds: ['accepted', 'unrequested'], otherExtension: true },
++            expected: { toolsListChanged: true, taskIds: ['accepted'] }
++        },
++        { name: 'ignores a malformed task ID list', acknowledged: { taskIds: ['accepted', 42] }, expected: { toolsListChanged: true } },
++        { name: 'leaves task IDs absent when omitted', acknowledged: {}, expected: { toolsListChanged: true } }
++    ])('$name', async ({ acknowledged, expected }) => {
++        const { clientTx, serverTx, written } = await scriptedModernNoAck();
++        const client = new Client({ name: 'c', version: '1' }, { versionNegotiation: { mode: 'auto' } });
++        await client.connect(clientTx);
++
++        const taskIds = ['accepted', 'declined'];
++        const pending = client.listen({ toolsListChanged: true, taskIds });
++        taskIds.push('unrequested');
++        const listen = written.at(-1) as JSONRPCRequest;
++        expect(listen).toMatchObject({
++            method: 'subscriptions/listen',
++            params: { notifications: { toolsListChanged: true, taskIds: ['accepted', 'declined'] } }
++        });
++        await serverTx.send({
++            jsonrpc: '2.0',
++            method: 'notifications/subscriptions/acknowledged',
++            params: {
++                _meta: { [SUBSCRIPTION_ID_META_KEY]: listen.id },
++                notifications: { toolsListChanged: true, ...acknowledged }
++            }
++        });
++
++        expect((await pending).honoredFilter).toEqual(expected);
++        await client.close();
++    });
++
+     it('close() sends notifications/cancelled referencing the listen id on any transport', async () => {
+         // Plain InMemoryTransport (neither child-process nor SSE-stream
+         // semantics): close() must NOT depend on transport-kind detection —
+@@ -163,6 +197,29 @@ describe('Client.listen()', () => {
+         await client.close();
+     });
+ 
++    it('reports a stamped server cancellation as graceful and accepts the matching completion without errors', async () => {
++        let listenId!: string | number;
++        const { clientTx, serverTx } = await scriptedModern(id => {
++            listenId = id;
++        });
++        const client = new Client({ name: 'c', version: '1' }, { versionNegotiation: { mode: 'auto' } });
++        const onerror = vi.fn();
++        client.onerror = onerror;
++        await client.connect(clientTx);
++        const sub = await client.listen({ toolsListChanged: true });
++        const _meta = { [SUBSCRIPTION_ID_META_KEY]: listenId };
++        await serverTx.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: listenId, _meta } });
++        await expect(sub.closed).resolves.toBe('graceful');
++        await serverTx.send({ jsonrpc: '2.0', id: listenId, result: { resultType: 'complete', _meta } });
++        expect(onerror).not.toHaveBeenCalled();
++
++        // A syntactically valid listen ID the client never issued is still an unexpected response.
++        const id = 'listen:1';
++        await serverTx.send({ jsonrpc: '2.0', id, result: { resultType: 'complete', _meta: { [SUBSCRIPTION_ID_META_KEY]: id } } });
++        expect(onerror).toHaveBeenCalledTimes(1);
++        await client.close();
++    });
++
+     it("inbound notifications/cancelled post-ack: closed resolves 'remote'; subscription torn down; handlers stop firing", async () => {
+         let listenId!: number | string;
+         let send!: (m: JSONRPCMessage) => void;
+diff --git a/packages/server/src/index.ts b/packages/server/src/index.ts
+index cfc87a2..e59ffa7 100644
+--- a/packages/server/src/index.ts
++++ b/packages/server/src/index.ts
+@@ -67,7 +67,14 @@ export { createRequestStateCodec } from './server/requestStateCodec';
+ export type { ServerOptions } from './server/server';
+ export { Server } from './server/server';
+ // subscriptions/listen change-event sourcing seam (protocol revision 2026-07-28).
+-export type { ServerEvent, ServerEventBus, ServerNotifier } from './server/serverEventBus';
++export type {
++    ExtensionServerEvent,
++    ListenContext,
++    ListenExtension,
++    ServerEvent,
++    ServerEventBus,
++    ServerNotifier
++} from './server/serverEventBus';
+ export { InMemoryServerEventBus } from './server/serverEventBus';
+ // StdioServerTransport and the serveStdio entry are exported from the './stdio' subpath — server stdio
+ // has only type-level Node imports (erased at compile time), but matching the client's `./stdio` subpath
+diff --git a/packages/server/src/server/createMcpHandler.ts b/packages/server/src/server/createMcpHandler.ts
+index 652ff9a..cbf75ac 100644
+--- a/packages/server/src/server/createMcpHandler.ts
++++ b/packages/server/src/server/createMcpHandler.ts
+@@ -71,7 +71,7 @@ import { DEFAULT_MAX_REQUEST_BODY_SIZE, readRequestBody, requestBodyTooLargeMess
+ import { createScopeChallengeResponse, findScopeChallenge, scopeChallengeResourceMetadataUrl } from './scopeChallenge';
+ import type { Server } from './server';
+ import { installModernOnlyHandlers, seedClientIdentityFromEnvelope, serverIdentityOf } from './server';
+-import type { ServerEventBus, ServerNotifier } from './serverEventBus';
++import type { ListenExtension, ServerEventBus, ServerNotifier } from './serverEventBus';
+ import { createServerNotifier, InMemoryServerEventBus } from './serverEventBus';
+ import { DEFAULT_SSE_KEEP_ALIVE_MS } from './sseKeepAlive';
+ import { WebStandardStreamableHTTPServerTransport } from './streamableHttp';
+@@ -205,6 +205,19 @@ export interface CreateMcpHandlerOptions {
+      * @default 1024
+      */
+     maxSubscriptions?: number;
++    /**
++     * Extensions that honor their own fields of the `subscriptions/listen`
++     * filter (for example the Tasks extension's `taskIds`) and deliver their
++     * own notifications, published with `notify.extension(method, params)` or
++     * `bus.publish({ kind: 'extension', ... })`. See {@linkcode ListenExtension}.
++     */
++    listenExtensions?: readonly ListenExtension[];
++    /**
++     * Abort to gracefully end live `subscriptions/listen` streams and refuse
++     * new listens with HTTP 503. Other requests continue normally. Call
++     * `handler.close()` after they drain to finish shutting down.
++     */
++    subscriptionShutdown?: AbortSignal;
+     /**
+      * SSE comment-frame keepalive interval for every SSE stream this handler
+      * serves, except the Events extension's `events/stream` streams, whose
+@@ -699,7 +712,7 @@ export async function isLegacyRequest(request: Request, parsedBody?: unknown, op
+  * request headers.
+  */
+ export function createMcpHandler(factory: McpServerFactory, options: CreateMcpHandlerOptions = {}): McpHttpHandler {
+-    const { legacy, onerror, responseMode } = options;
++    const { legacy, onerror, responseMode, subscriptionShutdown } = options;
+     const logger = guardLogger(options.logger);
+     const maxRequestBodySize = resolveMaxRequestBodySize(options.maxRequestBodySize);
+ 
+@@ -731,8 +744,10 @@ export function createMcpHandler(factory: McpServerFactory, options: CreateMcpHa
+         bus,
+         maxSubscriptions: options.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS,
+         keepAliveMs: options.keepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS,
++        ...(options.listenExtensions !== undefined && { extensions: options.listenExtensions }),
+         onerror: reportError
+     });
++    if (!subscriptionShutdown?.aborted) subscriptionShutdown?.addEventListener('abort', listenRouter.closeAll, { once: true });
+     if (responseMode === 'json') {
+         logger.warn?.(
+             "responseMode: 'json' drops mid-call notifications. subscriptions/listen and events/stream are always streamed regardless; " +
+@@ -812,6 +827,11 @@ export function createMcpHandler(factory: McpServerFactory, options: CreateMcpHa
+             }
+         }
+ 
++        const isListen = route.messageKind === 'request' && route.message.method === 'subscriptions/listen';
++        if (isListen && subscriptionShutdown?.aborted) {
++            return jsonRpcErrorResponse(503, -32_000, 'Subscriptions are shutting down', undefined, route.message.id);
++        }
++
+         const product = await factory({
+             era: 'modern',
+             ...(authInfo !== undefined && { authInfo }),
+@@ -833,11 +853,12 @@ export function createMcpHandler(factory: McpServerFactory, options: CreateMcpHa
+         // Authorization the consumer performs inside the factory therefore DOES
+         // see listen requests, although token verification still belongs at the
+         // middleware layer mounted in front of this entry.
+-        if (route.messageKind === 'request' && route.message.method === 'subscriptions/listen') {
++        if (isListen) {
+             const capabilities = server.getCapabilities();
+             const serverInfo = serverIdentityOf(server);
+             void product.close().catch(reportError);
+-            return listenRouter.serve(route.message, request.signal, capabilities, serverInfo);
++            if (closed || subscriptionShutdown?.aborted) return new Response(null, { status: 204 });
++            return listenRouter.serve(route.message, request, capabilities, serverInfo);
+         }
+ 
+         // SEP-2243 `Mcp-Param-*` server-side validation (pre-dispatch ladder
+@@ -1062,6 +1083,7 @@ export function createMcpHandler(factory: McpServerFactory, options: CreateMcpHa
+         bus,
+         close: async () => {
+             closed = true;
++            subscriptionShutdown?.removeEventListener('abort', listenRouter.closeAll);
+             listenRouter.closeAll();
+             const closing = [...inflight].map(server => server.close().catch(() => {}));
+             inflight.clear();
+diff --git a/packages/server/src/server/listenRouter.ts b/packages/server/src/server/listenRouter.ts
+index e58807d..cc1a162 100644
+--- a/packages/server/src/server/listenRouter.ts
++++ b/packages/server/src/server/listenRouter.ts
+@@ -17,23 +17,34 @@
+  * - Every notification on the stream (including the ack) carries the listen
+  *   request's JSON-RPC id under `_meta['io.modelcontextprotocol/subscriptionId']`.
+  * - The server MUST NOT deliver a notification type the client did not request.
+- * - Server-side graceful close (`closeAll()`) emits the empty
+- *   `subscriptions/listen` JSON-RPC result (the `SubscriptionsListenResult` —
+- *   `_meta` carries the subscription id) before closing the stream; an abrupt
+- *   transport close carries no response and the client treats it as a
+- *   disconnect.
++ * - Server shutdown cancels each live listen, then sends its completion
++ *   result. An abrupt transport close carries no response.
+  */
+ import type {
+     Implementation,
++    JSONRPCNotification,
+     JSONRPCRequest,
+     RequestId,
+     ServerCapabilities,
+     SubscriptionFilter
+ } from '@modelcontextprotocol/core-internal';
+-import { codecForVersion, MODERN_WIRE_REVISION, SERVER_INFO_META_KEY, SUBSCRIPTION_ID_META_KEY } from '@modelcontextprotocol/core-internal';
++import {
++    codecForVersion,
++    MODERN_WIRE_REVISION,
++    ProtocolError,
++    SERVER_INFO_META_KEY,
++    SUBSCRIPTION_ID_META_KEY
++} from '@modelcontextprotocol/core-internal';
+ 
+-import type { ServerEventBus } from './serverEventBus';
+-import { honoredSubset, listenFilterAccepts, serverEventToNotification } from './serverEventBus';
++import type { HonoredListen, ListenExtension, ServerEvent, ServerEventBus } from './serverEventBus';
++import {
++    assertListenExtensions,
++    CORE_CHANGE_NOTIFICATION_METHODS,
++    honoredListenAccepts,
++    honorListen,
++    serverEventToNotification,
++    validateListenExtensions
++} from './serverEventBus';
+ import { armSseKeepAlive, DEFAULT_SSE_KEEP_ALIVE_MS } from './sseKeepAlive';
+ 
+ /** Default capacity guard: refuse a new subscription when this many are already open. */
+@@ -47,6 +58,8 @@ export interface ListenRouterOptions {
+     maxSubscriptions?: number;
+     /** SSE comment-frame keepalive interval; `0` disables keepalive (default 15000). */
+     keepAliveMs?: number;
++    /** Extensions that honor their own filter fields and deliver their own notifications (see {@linkcode ListenExtension}). */
++    extensions?: readonly ListenExtension[];
+     /** Out-of-band error reporting (never alters the response). */
+     onerror?: (error: Error) => void;
+ }
+@@ -91,6 +104,57 @@ export function parseListenFilter(message: JSONRPCRequest): SubscriptionFilter |
+     return outcome.ok ? outcome.value.params?.notifications : undefined;
+ }
+ 
++/**
++ * The raw `params.notifications` object of a listen request, unknown fields
++ * included. The wire schema strips fields outside the core filter; this is
++ * what {@linkcode ListenExtension} hooks read their own fields from.
++ */
++function rawListenFilter(message: JSONRPCRequest): Record<string, unknown> {
++    const notifications: unknown = (message.params as { notifications?: unknown } | undefined)?.notifications;
++    return typeof notifications === 'object' && notifications !== null && !Array.isArray(notifications)
++        ? (notifications as Record<string, unknown>)
++        : {};
++}
++
++const INVALID_FILTER_MESSAGE = "Invalid params: 'notifications' is required and must be a valid SubscriptionFilter";
++
++/**
++ * Parse, validate and honor a listen request's filter, shared by the HTTP and
++ * stdio routers so both entries apply the same rules. Returns the honored
++ * listen, or the `-32602` message to answer with.
++ */
++async function honorListenRequest(
++    message: JSONRPCRequest,
++    capabilities: ServerCapabilities,
++    extensions: readonly ListenExtension[],
++    onerror: ((error: Error) => void) | undefined,
++    signal: AbortSignal,
++    requestInfo?: Request
++): Promise<HonoredListen | { invalid: string } | ProtocolError> {
++    const filter = parseListenFilter(message);
++    if (filter === undefined) return { invalid: INVALID_FILTER_MESSAGE };
++    const requested = rawListenFilter(message);
++    try {
++        const invalid = validateListenExtensions(requested, extensions, onerror);
++        if (invalid !== undefined) return { invalid: `Invalid params: ${invalid}` };
++        return await honorListen(
++            filter,
++            requested,
++            capabilities,
++            extensions,
++            {
++                request: message,
++                signal,
++                ...(requestInfo && { requestInfo })
++            },
++            onerror
++        );
++    } catch (error) {
++        if (error instanceof ProtocolError) return error;
++        throw error;
++    }
++}
++
+ /**
+  * The HTTP listen router: holds the set of open subscriptions and serves
+  * each listen request as an SSE response.
+@@ -108,12 +172,8 @@ export interface ListenRouter {
+      * graceful-close result's `_meta` (the spec's `SubscriptionsListenResultMetaObject`
+      * extends `ResultMetaObject`, so the serverInfo SHOULD applies there too).
+      */
+-    serve(message: JSONRPCRequest, signal: AbortSignal | undefined, capabilities: ServerCapabilities, serverInfo: Implementation): Response;
+-    /**
+-     * Gracefully close every open subscription stream: emits the empty
+-     * `subscriptions/listen` JSON-RPC result (the spec's graceful-close
+-     * signal) as the final SSE frame, then closes the stream.
+-     */
++    serve(message: JSONRPCRequest, request: Request, capabilities: ServerCapabilities, serverInfo: Implementation): Promise<Response>;
++    /** Cancel and complete each open subscription before closing its SSE stream. */
+     closeAll(): void;
+     /** The number of currently open subscription streams (for tests / introspection). */
+     readonly openCount: number;
+@@ -121,27 +181,25 @@ export interface ListenRouter {
+ 
+ export function createListenRouter(options: ListenRouterOptions): ListenRouter {
+     const { bus, onerror } = options;
++    const extensions = options.extensions ?? [];
++    assertListenExtensions(extensions);
+     const maxSubscriptions = options.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS;
+     const keepAliveMs = options.keepAliveMs ?? DEFAULT_SSE_KEEP_ALIVE_MS;
+ 
+-    const open = new Set<(graceful: boolean) => void>();
++    const open = new Set<(reason: 'shutdown') => void>();
+ 
+-    function serve(
++    async function serve(
+         message: JSONRPCRequest,
+-        signal: AbortSignal | undefined,
++        request: Request,
+         capabilities: ServerCapabilities,
+         serverInfo: Implementation
+-    ): Response {
++    ): Promise<Response> {
+         // Capacity guard, pre-ack: in-band -32603 on HTTP 200.
+         if (open.size >= maxSubscriptions) {
+             onerror?.(new Error(`subscriptions/listen refused: subscription limit reached (${maxSubscriptions})`));
+             return jsonRpcError(message.id, -32_603, 'Subscription limit reached');
+         }
+-        const filter = parseListenFilter(message);
+-        if (filter === undefined) {
+-            return jsonRpcError(message.id, -32_602, "Invalid params: 'notifications' is required and must be a valid SubscriptionFilter");
+-        }
+-        const honored = honoredSubset(filter, capabilities);
++        const lifetime = new AbortController();
+         // The spec carries the listen request's JSON-RPC id verbatim as the
+         // subscription id; demux is per-connection (each HTTP listen has its
+         // own SSE stream) so client-chosen ids cannot route across requests.
+@@ -152,7 +210,7 @@ export function createListenRouter(options: ListenRouterOptions): ListenRouter {
+         let closed = false;
+         let unsubscribe: (() => void) | undefined;
+         let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
+-        let abortCleanup: (() => void) | undefined;
++        const onAbort = () => teardown('silent');
+ 
+         const writeFrame = (frame: string) => {
+             if (closed) return;
+@@ -166,24 +224,12 @@ export function createListenRouter(options: ListenRouterOptions): ListenRouter {
+             writeFrame(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method, params })}\n\n`);
+         };
+ 
+-        const teardown = (graceful: boolean) => {
++        const teardown = (reason: 'silent' | 'complete' | 'shutdown') => {
+             if (closed) return;
+-            if (graceful) {
+-                // Server-side graceful close: emit the empty
+-                // `subscriptions/listen` JSON-RPC result before closing the
+-                // stream so the client distinguishes graceful end from a
+-                // transport drop. Written before `closed = true` so writeFrame
+-                // still enqueues.
+-                writeFrame(
+-                    `event: message\ndata: ${JSON.stringify({
+-                        jsonrpc: '2.0',
+-                        id: subscriptionId,
+-                        result: {
+-                            resultType: 'complete',
+-                            _meta: { [SUBSCRIPTION_ID_META_KEY]: subscriptionId, [SERVER_INFO_META_KEY]: serverInfo }
+-                        }
+-                    })}\n\n`
+-                );
++            if (controller && reason !== 'silent') {
++                // An empty acknowledgment completes immediately. Only shutdown cancels a live subscription.
++                if (reason === 'shutdown') writeFrame(`event: message\ndata: ${JSON.stringify(listenCancellation(subscriptionId))}\n\n`);
++                writeFrame(`event: message\ndata: ${JSON.stringify(listenCompletion(subscriptionId, serverInfo))}\n\n`);
+             }
+             closed = true;
+             try {
+@@ -192,77 +238,96 @@ export function createListenRouter(options: ListenRouterOptions): ListenRouter {
+                 onerror?.(error instanceof Error ? error : new Error(String(error)));
+             }
+             if (keepAliveTimer !== undefined) clearInterval(keepAliveTimer);
+-            abortCleanup?.();
++            request.signal.removeEventListener('abort', onAbort);
++            lifetime.abort();
+             open.delete(teardown);
+             try {
+-                controller.close();
++                controller?.close();
+             } catch {
+                 // Already closed/cancelled by the consumer.
+             }
+         };
+ 
+-        const readable = new ReadableStream<Uint8Array>({
+-            start(streamController) {
+-                controller = streamController;
+-
+-                // Ack-first MUST: the acknowledged notification is the first
+-                // frame on the stream, stamped with the subscription id.
+-                const ack = stampSubscriptionId(
+-                    { method: 'notifications/subscriptions/acknowledged', params: { notifications: honored } },
+-                    subscriptionId
+-                );
+-                writeNotification(ack.method, ack.params);
+-
+-                // Nothing honored means nothing can ever be delivered: complete the subscription instead of holding the stream.
+-                if (Object.keys(honored).length === 0) {
+-                    teardown(true);
+-                    return;
+-                }
++        // Pending authorization counts against capacity and is cancellable before the first frame.
++        open.add(teardown);
++        request.signal.addEventListener('abort', onAbort, { once: true });
++        if (request.signal.aborted) onAbort();
++        let honored;
++        try {
++            honored = await honorListenRequest(message, capabilities, extensions, onerror, lifetime.signal, request);
++        } catch (error) {
++            teardown('silent');
++            throw error;
++        }
++        if (closed) return new Response(null, { status: 204 });
++        if (honored instanceof ProtocolError) {
++            teardown('silent');
++            const { code, message: reason, data } = honored;
++            return Response.json({ jsonrpc: '2.0', id: message.id, error: { code, message: reason, data } }, { status: 400 });
++        }
++        if ('invalid' in honored) {
++            teardown('silent');
++            return jsonRpcError(message.id, -32_602, honored.invalid);
++        }
+ 
+-                // Only after the ack frame is enqueued does delivery activate.
+-                unsubscribe = bus.subscribe(event => {
+-                    if (closed || !listenFilterAccepts(honored, event)) return;
+-                    const note = stampSubscriptionId(serverEventToNotification(event), subscriptionId);
+-                    writeNotification(note.method, note.params);
+-                });
++        try {
++            const readable = new ReadableStream<Uint8Array>({
++                start(streamController) {
++                    controller = streamController;
++
++                    // Ack-first MUST: the acknowledged notification is the first
++                    // frame on the stream, stamped with the subscription id.
++                    const ack = stampSubscriptionId(
++                        { method: 'notifications/subscriptions/acknowledged', params: { notifications: honored.ack } },
++                        subscriptionId
++                    );
++                    writeNotification(ack.method, ack.params);
++
++                    // Nothing honored means nothing can ever be delivered: complete the subscription instead of holding the stream.
++                    if (Object.keys(honored.ack).length === 0) {
++                        teardown('complete');
++                        return;
++                    }
+ 
+-                keepAliveTimer = armSseKeepAlive(keepAliveMs, () => writeFrame(': keepalive\n\n'));
++                    // Only after the ack frame is enqueued does delivery activate.
++                    const deliver = (event: ServerEvent) => {
++                        if (closed || !honoredListenAccepts(honored, event, onerror)) return;
++                        const note = stampSubscriptionId(serverEventToNotification(event), subscriptionId);
++                        writeNotification(note.method, note.params);
++                    };
++                    unsubscribe = bus.subscribe(deliver);
++
++                    keepAliveTimer = armSseKeepAlive(keepAliveMs, () => writeFrame(': keepalive\n\n'));
++
++                    honored.start(deliver);
++                },
++                cancel() {
++                    // The client closed the SSE stream — the spec's HTTP cancel
++                    // signal. Not a server-side graceful close, so no listen
++                    // result is written (and the consumer is gone anyway).
++                    teardown('silent');
++                }
++            });
+ 
+-                open.add(teardown);
+-            },
+-            cancel() {
+-                // The client closed the SSE stream — the spec's HTTP cancel
+-                // signal. Not a server-side graceful close, so no listen
+-                // result is written (and the consumer is gone anyway).
+-                teardown(false);
+-            }
+-        });
+-
+-        if (signal !== undefined) {
+-            if (signal.aborted) {
+-                teardown(false);
+-            } else {
+-                const onAbort = () => teardown(false);
+-                signal.addEventListener('abort', onAbort, { once: true });
+-                abortCleanup = () => signal.removeEventListener('abort', onAbort);
+-            }
++            return new Response(readable, {
++                status: 200,
++                headers: {
++                    'Content-Type': 'text/event-stream',
++                    'Cache-Control': 'no-cache, no-transform',
++                    Connection: 'keep-alive',
++                    'X-Accel-Buffering': 'no'
++                }
++            });
++        } catch (error) {
++            teardown('silent');
++            throw error;
+         }
+-
+-        return new Response(readable, {
+-            status: 200,
+-            headers: {
+-                'Content-Type': 'text/event-stream',
+-                'Cache-Control': 'no-cache, no-transform',
+-                Connection: 'keep-alive',
+-                'X-Accel-Buffering': 'no'
+-            }
+-        });
+     }
+ 
+     return {
+         serve,
+         closeAll() {
+-            for (const teardown of open) teardown(true);
++            for (const teardown of open) teardown('shutdown');
+         },
+         get openCount() {
+             return open.size;
+@@ -270,9 +335,25 @@ export function createListenRouter(options: ListenRouterOptions): ListenRouter {
+     };
+ }
+ 
+-/* ------------------------------------------------------------------------ *
+- * Stdio listen router
+- * ------------------------------------------------------------------------ */
++/** Cancellation must name the still-active request before its terminal result. */
++function listenCancellation(id: RequestId): JSONRPCNotification {
++    return {
++        jsonrpc: '2.0',
++        method: 'notifications/cancelled',
++        params: { requestId: id, _meta: { [SUBSCRIPTION_ID_META_KEY]: id } }
++    };
++}
++
++function listenCompletion(id: RequestId, serverInfo?: Implementation): ListenCloseFrame {
++    return {
++        jsonrpc: '2.0',
++        id,
++        result: {
++            resultType: 'complete',
++            _meta: { [SUBSCRIPTION_ID_META_KEY]: id, ...(serverInfo !== undefined && { [SERVER_INFO_META_KEY]: serverInfo }) }
++        }
++    };
++}
+ 
+ /** A graceful-close `subscriptions/listen` result frame emitted by {@linkcode StdioListenRouter.teardownAll}. */
+ export interface ListenCloseFrame {
+@@ -284,12 +365,13 @@ export interface ListenCloseFrame {
+     };
+ }
+ 
+-const CHANGE_NOTIFICATION_METHODS: ReadonlySet<string> = new Set([
+-    'notifications/tools/list_changed',
+-    'notifications/prompts/list_changed',
+-    'notifications/resources/list_changed',
+-    'notifications/resources/updated'
+-]);
++interface StdioSubscription {
++    lifetime: AbortController;
++    /** Set when the ack is written, even if stdout is still waiting for drain. */
++    ack?: 'empty' | 'live';
++    /** Delivery starts only after the ack write resolves. */
++    listen?: HonoredListen;
++}
+ 
+ /**
+  * Per-connection listen state for the stdio entry. One instance is held by
+@@ -301,7 +383,9 @@ const CHANGE_NOTIFICATION_METHODS: ReadonlySet<string> = new Set([
+  */
+ export class StdioListenRouter {
+     /** Active subscriptions, keyed by the listen request's JSON-RPC id verbatim. */
+-    private readonly _subs = new Map<RequestId, SubscriptionFilter>();
++    private readonly _subs = new Map<RequestId, StdioSubscription>();
++    /** Notification methods some extension delivers through listen subscriptions. */
++    private readonly _extensionMethods: ReadonlySet<string>;
+     /**
+      * The serving instance's declared capabilities. Filled in by the entry
+      * once the modern instance is constructed (the router is created before
+@@ -319,10 +403,14 @@ export class StdioListenRouter {
+     constructor(
+         private readonly _maxSubscriptions: number = DEFAULT_MAX_SUBSCRIPTIONS,
+         serverCapabilities?: ServerCapabilities,
+-        serverInfo?: Implementation
++        serverInfo?: Implementation,
++        private readonly _extensions: readonly ListenExtension[] = [],
++        private readonly _onerror?: (error: Error) => void
+     ) {
+         this._serverCapabilities = serverCapabilities;
+         this._serverInfo = serverInfo;
++        assertListenExtensions(_extensions);
++        this._extensionMethods = new Set(_extensions.flatMap(extension => extension.methods));
+     }
+ 
+     /**
+@@ -343,8 +431,8 @@ export class StdioListenRouter {
+ 
+     /**
+      * Serve one inbound `subscriptions/listen` request: registers the
+-     * subscription and returns the stamped acknowledged notification (or, on
+-     * capacity / params rejection, the in-band JSON-RPC error response).
++     * subscription and sends the stamped acknowledgment. Returns a terminal
++     * result for an empty extension listen, or the JSON-RPC error on rejection.
+      *
+      * @throws when called before {@linkcode setServerCapabilities} (or the
+      * constructor) has supplied the serving instance's capabilities. Honoring a
+@@ -352,7 +440,10 @@ export class StdioListenRouter {
+      * open (deliver unadvertised types); the entry guarantees capabilities are
+      * set before any listen request is routed here.
+      */
+-    serve(message: JSONRPCRequest): NotificationBody | { jsonrpc: '2.0'; id: RequestId; error: { code: number; message: string } } {
++    async serve(
++        message: JSONRPCRequest,
++        send: (notification: NotificationBody) => Promise<void>
++    ): Promise<ListenCloseFrame | { jsonrpc: '2.0'; id: RequestId; error: { code: number; message: string; data?: unknown } } | undefined> {
+         if (this._serverCapabilities === undefined) {
+             throw new Error(
+                 'StdioListenRouter.serve() called before setServerCapabilities(); refusing to honor a filter without capabilities'
+@@ -361,17 +452,43 @@ export class StdioListenRouter {
+         if (this._subs.size >= this._maxSubscriptions) {
+             return { jsonrpc: '2.0', id: message.id, error: { code: -32_603, message: 'Subscription limit reached' } };
+         }
+-        const filter = parseListenFilter(message);
+-        if (filter === undefined) {
+-            return {
+-                jsonrpc: '2.0',
+-                id: message.id,
+-                error: { code: -32_602, message: "Invalid params: 'notifications' is required and must be a valid SubscriptionFilter" }
+-            };
++        const id = message.id;
++        if (this._subs.has(id)) {
++            return { jsonrpc: '2.0', id, error: { code: -32_600, message: 'Duplicate subscription id' } };
++        }
++        const lifetime = new AbortController();
++        const subscription: StdioSubscription = { lifetime };
++        this._subs.set(id, subscription);
++        try {
++            const honored = await honorListenRequest(message, this._serverCapabilities, this._extensions, this._onerror, lifetime.signal);
++            if (lifetime.signal.aborted) return;
++            if (honored instanceof ProtocolError) {
++                const { code, message: reason, data } = honored;
++                return { jsonrpc: '2.0', id, error: { code, message: reason, ...(data !== undefined && { data }) } };
++            }
++            if ('invalid' in honored) {
++                return { jsonrpc: '2.0', id, error: { code: -32_602, message: honored.invalid } };
++            }
++            // The wire can deliver the ack before its write promise resolves.
++            subscription.ack = this._extensions.length > 0 && Object.keys(honored.ack).length === 0 ? 'empty' : 'live';
++            await send(
++                stampSubscriptionId({ method: 'notifications/subscriptions/acknowledged', params: { notifications: honored.ack } }, id)
++            );
++            if (lifetime.signal.aborted) return;
++            // An empty extension listen has no possible deliveries. Preserve core-only stdio behavior.
++            if (subscription.ack === 'empty') return listenCompletion(id, this._serverInfo);
++            subscription.listen = honored;
++            honored.start(event => {
++                if (!honoredListenAccepts(honored, event, this._onerror)) return;
++                void send(stampSubscriptionId(serverEventToNotification(event), id)).catch(error => {
++                    if (!lifetime.signal.aborted) this.cancel(id);
++                    this._onerror?.(error instanceof Error ? error : new Error(String(error)));
++                });
++            });
++            return undefined;
++        } finally {
++            if (!subscription.listen && !lifetime.signal.aborted) this.cancel(id);
+         }
+-        const honored = honoredSubset(filter, this._serverCapabilities);
+-        this._subs.set(message.id, honored);
+-        return stampSubscriptionId({ method: 'notifications/subscriptions/acknowledged', params: { notifications: honored } }, message.id);
+     }
+ 
+     /**
+@@ -380,62 +497,58 @@ export class StdioListenRouter {
+      * is delivered for that subscription id (the post-cancel hardening).
+      */
+     cancel(id: RequestId): boolean {
+-        return this._subs.delete(id);
++        const subscription = this._subs.get(id);
++        if (!subscription) return false;
++        this._subs.delete(id);
++        subscription.lifetime.abort();
++        return true;
+     }
+ 
+     /**
+      * Route an outbound notification through the active subscriptions.
+      *
+-     * - For a subscription-gated change notification, returns one stamped copy
++     * - For a subscription-gated change notification, or a notification whose
++     *   method a {@linkcode ListenExtension} declares, returns one stamped copy
+      *   per subscription that opted in to it (an empty array means it is
+      *   dropped — the modern era never delivers an un-requested change type).
+      * - For any other outbound message, returns `'passthrough'` (the entry
+      *   forwards it as-is).
+      */
+     routeOutbound(message: { method: string; params?: { [key: string]: unknown } }): NotificationBody[] | 'passthrough' {
+-        if (!CHANGE_NOTIFICATION_METHODS.has(message.method)) {
++        let event: ServerEvent;
++        if (CORE_CHANGE_NOTIFICATION_METHODS.has(message.method)) {
++            const uriParam: unknown = message.params?.['uri'];
++            const uri = typeof uriParam === 'string' ? uriParam : undefined;
++            event = notificationToServerEvent(message.method, uri);
++        } else if (this._extensionMethods.has(message.method)) {
++            event = { kind: 'extension', method: message.method, ...(message.params !== undefined && { params: message.params }) };
++        } else {
+             return 'passthrough';
+         }
+-        const uriParam: unknown = message.params?.['uri'];
+-        const uri = typeof uriParam === 'string' ? uriParam : undefined;
+-        const event = notificationToServerEvent(message.method, uri);
+         const out: NotificationBody[] = [];
+-        for (const [subscriptionId, filter] of this._subs) {
+-            if (listenFilterAccepts(filter, event)) {
++        for (const [subscriptionId, { listen }] of this._subs) {
++            if (listen && honoredListenAccepts(listen, event, this._onerror)) {
+                 out.push(stampSubscriptionId({ method: message.method, params: message.params ?? {} }, subscriptionId));
+             }
+         }
+         return out;
+     }
+ 
+-    /**
+-     * Server-side graceful teardown of every active subscription: returns the
+-     * empty `subscriptions/listen` JSON-RPC result for each subscription id —
+-     * the spec's graceful-close signal, `_meta` carrying the subscription id
+-     * and the serving instance's identity — for the entry to emit before
+-     * closing the wire. Clears the set so nothing further is delivered.
+-     */
+-    teardownAll(): ListenCloseFrame[] {
+-        const out: ListenCloseFrame[] = [];
+-        for (const id of this._subs.keys()) {
+-            out.push({
+-                jsonrpc: '2.0',
+-                id,
+-                result: {
+-                    resultType: 'complete',
+-                    _meta: {
+-                        [SUBSCRIPTION_ID_META_KEY]: id,
+-                        ...(this._serverInfo !== undefined && { [SERVER_INFO_META_KEY]: this._serverInfo })
+-                    }
+-                }
+-            });
++    /** Stop producers and return each live subscription's cancellation followed by its completion. */
++    teardownAll(): (JSONRPCNotification | ListenCloseFrame)[] {
++        const out: (JSONRPCNotification | ListenCloseFrame)[] = [];
++        for (const [id, subscription] of this._subs) {
++            this.cancel(id);
++            if (!subscription.ack) continue;
++            if (subscription.ack === 'live') out.push(listenCancellation(id));
++            out.push(listenCompletion(id, this._serverInfo));
+         }
+         this._subs.clear();
+         return out;
+     }
+ }
+ 
+-function notificationToServerEvent(method: string, uri: string | undefined): import('./serverEventBus').ServerEvent {
++function notificationToServerEvent(method: string, uri: string | undefined): ServerEvent {
+     switch (method) {
+         case 'notifications/tools/list_changed': {
+             return { kind: 'tools_list_changed' };
+diff --git a/packages/server/src/server/serveStdio.ts b/packages/server/src/server/serveStdio.ts
+index 39e5fd6..8c7dac8 100644
+--- a/packages/server/src/server/serveStdio.ts
++++ b/packages/server/src/server/serveStdio.ts
+@@ -80,6 +80,7 @@ import { DEFAULT_MAX_SUBSCRIPTIONS, StdioListenRouter } from './listenRouter';
+ import { McpServer } from './mcp';
+ import type { Server } from './server';
+ import { installModernOnlyHandlers, serverIdentityOf } from './server';
++import type { ListenExtension } from './serverEventBus';
+ import { StdioServerTransport } from './stdio';
+ 
+ /** Options for {@linkcode serveStdio}. */
+@@ -115,6 +116,16 @@ export interface ServeStdioOptions {
+      * @default 1024
+      */
+     maxSubscriptions?: number;
++    /**
++     * Extensions that honor their own fields of the `subscriptions/listen`
++     * filter (for example the Tasks extension's `taskIds`) and deliver their
++     * own notifications. On a modern connection, a notification the pinned
++     * instance sends with a method an extension declares is routed like a
++     * change notification: delivered, stamped, to each subscription the
++     * extension accepts it on, and dropped when none does. See
++     * {@linkcode ListenExtension}.
++     */
++    listenExtensions?: readonly ListenExtension[];
+ }
+ 
+ /** The handle returned by {@linkcode serveStdio}. */
+@@ -412,7 +423,13 @@ export function serveStdio(factory: McpServerFactory, options: ServeStdioOptions
+      * change notifications pass straight through (the 2025 unsolicited
+      * delivery model is unchanged).
+      */
+-    const listenRouter = new StdioListenRouter(options.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS);
++    const listenRouter = new StdioListenRouter(
++        options.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS,
++        undefined,
++        undefined,
++        options.listenExtensions,
++        reportError
++    );
+ 
+     /** Outbound intercept installed on a modern instance's channel. */
+     const modernOutboundIntercept = (message: JSONRPCMessage): 'handled' | undefined => {
+@@ -463,11 +480,15 @@ export function serveStdio(factory: McpServerFactory, options: ServeStdioOptions
+                 });
+                 reply = { jsonrpc: '2.0' as const, id: message.id, error: { code: error.code, message: error.message, data: error.data } };
+             } else {
+-                reply = listenRouter.serve(message);
++                const serving = listenRouter
++                    .serve(message, note => wire.send({ jsonrpc: '2.0', ...note }))
++                    .then(response => response && wire.send(response))
++                    .catch(error => reportError(toError(error)));
++                // Don't block the inbound cancellation behind the authorization it must interrupt.
++                if (!options.listenExtensions?.length) await serving;
++                return true;
+             }
+-            await wire
+-                .send('error' in reply ? reply : { jsonrpc: '2.0', method: reply.method, params: reply.params })
+-                .catch(error => reportError(toError(error)));
++            await wire.send(reply).catch(error => reportError(toError(error)));
+             return true;
+         }
+         if (isJSONRPCNotification(message) && message.method === 'notifications/cancelled') {
+@@ -788,13 +809,9 @@ export function serveStdio(factory: McpServerFactory, options: ServeStdioOptions
+         closing = true;
+         const current = state;
+         state = { phase: 'closed' };
+-        // Stdio server-side graceful teardown: emit the empty
+-        // `subscriptions/listen` JSON-RPC result for every active subscription
+-        // (the spec's graceful-close signal — `SubscriptionsListenResult`)
+-        // before the wire is closed, so the client distinguishes graceful end
+-        // from a transport drop.
+-        for (const result of listenRouter.teardownAll()) {
+-            await wire.send(result).catch(error => reportError(toError(error)));
++        // Send cancellation before the completion result for each live subscription.
++        for (const frame of listenRouter.teardownAll()) {
++            await wire.send(frame).catch(error => reportError(toError(error)));
+         }
+         if (current.phase === 'probe' || current.phase === 'pinned') {
+             await current.instance.product.close().catch(error => reportError(toError(error)));
+@@ -813,6 +830,7 @@ export function serveStdio(factory: McpServerFactory, options: ServeStdioOptions
+         }
+     };
+     wire.onclose = () => {
++        listenRouter.teardownAll();
+         if (closing || state.phase === 'closed') {
+             return;
+         }
+diff --git a/packages/server/src/server/serverEventBus.ts b/packages/server/src/server/serverEventBus.ts
+index 580cd8b..392b06d 100644
+--- a/packages/server/src/server/serverEventBus.ts
++++ b/packages/server/src/server/serverEventBus.ts
+@@ -1,4 +1,24 @@
+-import type { JSONRPCNotification, ServerCapabilities, SubscriptionFilter } from '@modelcontextprotocol/core-internal';
++import type { JSONRPCNotification, JSONRPCRequest, ServerCapabilities, SubscriptionFilter } from '@modelcontextprotocol/core-internal';
++import { ProtocolError } from '@modelcontextprotocol/core-internal';
++
++/**
++ * Context for one listen request. Authorization can run asynchronously in
++ * honor(); delivery starts only after the entry writes the acknowledgment.
++ */
++export interface ListenContext {
++    /** Original JSON-RPC request, including this request's metadata envelope. */
++    readonly request: JSONRPCRequest;
++    /** Original HTTP request passed to fetch(), absent on stdio. */
++    readonly requestInfo?: Request;
++    /** Aborted on cancellation, rejection, disconnect or server close. */
++    readonly signal: AbortSignal;
++    /**
++     * Start a producer for this subscription only. Its events pass through
++     * the extension's accepts() filter and the router stamps the id. Return
++     * a cleanup function to release the producer when the signal aborts.
++     */
++    onStart(callback: (send: (event: ExtensionServerEvent) => void) => void | (() => void)): void;
++}
+ 
+ /**
+  * A change event a server publishes for delivery on open `subscriptions/listen`
+@@ -8,6 +28,9 @@ import type { JSONRPCNotification, ServerCapabilities, SubscriptionFilter } from
+  * - `prompts_list_changed` → `notifications/prompts/list_changed`
+  * - `resources_list_changed` → `notifications/resources/list_changed`
+  * - `resource_updated` → `notifications/resources/updated` (carries the URI)
++ * - `extension` → its own `method`, with `params` forwarded as-is; delivered
++ *   only to subscriptions whose honored filter a {@linkcode ListenExtension}
++ *   declaring that method accepts
+  *
+  * The bus carries the event and any forwarded notification params — the
+  * entry's listen router owns subscription-id stamping and per-stream filtering.
+@@ -17,11 +40,255 @@ export type ServerEvent = (
+     | { kind: 'prompts_list_changed' }
+     | { kind: 'resources_list_changed' }
+     | { kind: 'resource_updated'; uri: string }
++    | { kind: 'extension'; method: string }
+ ) & {
+     /** Forwarded notification params; the router stamps its own subscription ID and the event's resource URI. */
+     params?: JSONRPCNotification['params'];
+ };
+ 
++/** A {@linkcode ServerEvent} published by an extension (for example the Tasks extension's status notifications). */
++export type ExtensionServerEvent = Extract<ServerEvent, { kind: 'extension' }>;
++
++/**
++ * An extension point for `subscriptions/listen`: lets an extension honor its
++ * own fields of the requested filter (for example the Tasks extension's
++ * `notifications.taskIds`) and deliver its own notifications on the stream.
++ *
++ * The serving entry keeps owning the wire: ack-first, subscription-id
++ * stamping, keepalive, subscription limits and teardown. Both
++ * `createMcpHandler` and `serveStdio` accept a `listenExtensions` option.
++ *
++ * Rules the entry enforces:
++ *
++ * - The core filter is honored first, against the server's capabilities.
++ *   An extension cannot add or change a core field
++ *   (`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`,
++ *   `resourceSubscriptions`); such keys in its result are dropped and reported.
++ * - The fields an extension honors appear in the acknowledged filter and are
++ *   kept on the subscription's record; {@linkcode accepts} sees exactly them.
++ * - A ProtocolError from validate() or honor() rejects the entire listen before acknowledgment.
++ * - If {@linkcode honor} throws any other error, its fields are left out of both the ack and
++ *   the subscription record (so its events are never delivered on that
++ *   subscription), the error is reported through `onerror`, and the core
++ *   subscription is served as usual.
++ * - {@linkcode accepts} is consulted only for `extension` events whose method
++ *   is in {@linkcode methods}; core change events never reach it. If it
++ *   throws, the event is not delivered on that subscription and the error is
++ *   reported.
++ */
++export interface ListenExtension {
++    /** A name for error reports (for example `'io.modelcontextprotocol/tasks'`). */
++    readonly name: string;
++    /** The notification methods this extension delivers through listen streams. */
++    readonly methods: readonly string[];
++    /**
++     * Check the shape of this extension's fields in the requested filter.
++     * Return an error message to reject the whole listen with `-32602`
++     * (a malformed field is a client error), or `undefined` when they are
++     * absent or well-formed.
++     */
++    validate?(requested: Readonly<Record<string, unknown>>): string | undefined;
++    /**
++     * The fields of the requested filter this extension honors, given the
++     * server's capabilities. `requested` is the raw `params.notifications`
++     * object of the listen request. Return `undefined` (or an empty object)
++     * to honor nothing.
++     */
++    honor(
++        requested: Readonly<Record<string, unknown>>,
++        capabilities: ServerCapabilities,
++        context: ListenContext
++    ): Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>;
++    /** Whether an event of one of {@linkcode methods} matches the fields this extension honored on a subscription. */
++    accepts(honored: Readonly<Record<string, unknown>>, event: ExtensionServerEvent): boolean;
++}
++
++/**
++ * What one subscription honors: the core filter and each extension's fields.
++ * @internal
++ */
++export interface HonoredListen {
++    /** Activate producers after the acknowledgment. */
++    start(send: (event: ExtensionServerEvent) => void): void;
++    /** The acknowledged filter: the core fields plus every extension's fields. */
++    readonly ack: Record<string, unknown>;
++    /** The honored core filter. */
++    readonly core: SubscriptionFilter;
++    /** The fields each extension honored (extensions that honored nothing are absent). */
++    readonly extensions: ReadonlyArray<{ readonly extension: ListenExtension; readonly honored: Readonly<Record<string, unknown>> }>;
++}
++
++const CORE_FILTER_KEYS: ReadonlySet<string> = new Set([
++    'toolsListChanged',
++    'promptsListChanged',
++    'resourcesListChanged',
++    'resourceSubscriptions'
++]);
++
++/** The core change notifications `subscriptions/listen` filters itself; no extension may declare one. */
++export const CORE_CHANGE_NOTIFICATION_METHODS: ReadonlySet<string> = new Set([
++    'notifications/tools/list_changed',
++    'notifications/prompts/list_changed',
++    'notifications/resources/list_changed',
++    'notifications/resources/updated'
++]);
++
++/**
++ * Throws when an extension declares a core change notification, or two
++ * extensions declare the same method. Called when a router is built, so a
++ * misconfiguration fails at startup rather than per request.
++ * @internal
++ */
++export function assertListenExtensions(extensions: readonly ListenExtension[]): void {
++    const declared = new Map<string, string>();
++    for (const extension of extensions) {
++        for (const method of extension.methods) {
++            if (CORE_CHANGE_NOTIFICATION_METHODS.has(method)) {
++                throw new Error(`listenExtensions: extension '${extension.name}' cannot declare the core notification ${method}`);
++            }
++            const owner = declared.get(method);
++            if (owner !== undefined) {
++                throw new Error(`listenExtensions: ${method} is declared by both '${owner}' and '${extension.name}'`);
++            }
++            declared.set(method, extension.name);
++        }
++    }
++}
++
++function toError(error: unknown): Error {
++    return error instanceof Error ? error : new Error(String(error));
++}
++
++/**
++ * Check every extension's fields in a requested filter. Returns the first
++ * error message (the entry answers `-32602`), or `undefined`.
++ * @internal
++ */
++export function validateListenExtensions(
++    requested: Readonly<Record<string, unknown>>,
++    extensions: readonly ListenExtension[],
++    onerror?: (error: Error) => void
++): string | undefined {
++    for (const extension of extensions) {
++        if (extension.validate === undefined) continue;
++        let message: string | undefined;
++        try {
++            message = extension.validate(requested);
++        } catch (error) {
++            if (error instanceof ProtocolError) throw error;
++            onerror?.(new Error(`subscriptions/listen: extension '${extension.name}' validate() threw: ${toError(error).message}`));
++            continue;
++        }
++        if (message !== undefined) return message;
++    }
++    return undefined;
++}
++
++/**
++ * Honor a requested filter: the core subset first (see
++ * {@linkcode honoredSubset}), then each extension's fields. See
++ * {@linkcode ListenExtension} for the rules.
++ * @internal
++ */
++export async function honorListen(
++    filter: SubscriptionFilter,
++    requested: Readonly<Record<string, unknown>>,
++    capabilities: ServerCapabilities,
++    extensions: readonly ListenExtension[],
++    context: Omit<ListenContext, 'onStart'>,
++    onerror?: (error: Error) => void
++): Promise<HonoredListen> {
++    const producers: Array<(send: (event: ExtensionServerEvent) => void) => void> = [];
++    const core = honoredSubset(filter, capabilities);
++    const ack: Record<string, unknown> = { ...core };
++    const honoredExtensions: Array<{ extension: ListenExtension; honored: Record<string, unknown> }> = [];
++    for (const extension of extensions) {
++        if (context.signal.aborted) break;
++        const starts: Parameters<ListenContext['onStart']>[0][] = [];
++        const lifetime = new AbortController();
++        const signal = AbortSignal.any([context.signal, lifetime.signal]);
++        let result: Record<string, unknown> | undefined;
++        try {
++            result = await extension.honor(requested, capabilities, { ...context, signal, onStart: callback => starts.push(callback) });
++        } catch (error) {
++            lifetime.abort();
++            if (error instanceof ProtocolError) throw error;
++            const reason = toError(error).message;
++            const message = `subscriptions/listen: extension '${extension.name}' honor() threw; its fields are not honored: ${reason}`;
++            onerror?.(new Error(message));
++            continue;
++        }
++        if (result === undefined || signal.aborted) {
++            lifetime.abort();
++            continue;
++        }
++        const honored: Record<string, unknown> = {};
++        for (const [key, value] of Object.entries(result)) {
++            if (value === undefined) continue;
++            if (CORE_FILTER_KEYS.has(key) || Object.hasOwn(ack, key)) {
++                onerror?.(new Error(`subscriptions/listen: extension '${extension.name}' cannot honor '${key}'; the field is dropped`));
++                continue;
++            }
++            honored[key] = value;
++            ack[key] = value;
++        }
++        if (Object.keys(honored).length === 0) {
++            lifetime.abort();
++            continue;
++        }
++        honoredExtensions.push({ extension, honored });
++        for (const start of starts) {
++            producers.push(send => {
++                if (signal.aborted) return;
++                try {
++                    const stop = start(event => {
++                        if (!signal.aborted && extension.methods.includes(event.method)) send(event);
++                    });
++                    if (!stop) return;
++                    const dispose = () => {
++                        try {
++                            stop();
++                        } catch (error) {
++                            onerror?.(toError(error));
++                        }
++                    };
++                    if (signal.aborted) dispose();
++                    else signal.addEventListener('abort', dispose, { once: true });
++                } catch (error) {
++                    onerror?.(toError(error));
++                }
++            });
++        }
++    }
++    return {
++        ack,
++        core,
++        extensions: honoredExtensions,
++        start(send) {
++            for (const produce of producers) produce(send);
++        }
++    };
++}
++
++/**
++ * Whether a subscription accepts an event: core events go through
++ * {@linkcode listenFilterAccepts}; extension events through the extensions
++ * that declare the event's method and honored fields on this subscription.
++ * @internal
++ */
++export function honoredListenAccepts(listen: HonoredListen, event: ServerEvent, onerror?: (error: Error) => void): boolean {
++    if (event.kind !== 'extension') return listenFilterAccepts(listen.core, event);
++    for (const { extension, honored } of listen.extensions) {
++        if (!extension.methods.includes(event.method)) continue;
++        try {
++            if (extension.accepts(honored, event)) return true;
++        } catch (error) {
++            onerror?.(new Error(`subscriptions/listen: extension '${extension.name}' accepts() threw: ${toError(error).message}`));
++        }
++    }
++    return false;
++}
++
+ /**
+  * The server-side change-event seam for `subscriptions/listen`.
+  *
+@@ -106,6 +373,11 @@ export interface ServerNotifier {
+     resourcesChanged(): void;
+     /** Publish `notifications/resources/updated` for `uri` to every open subscription that opted in to that URI. */
+     resourceUpdated(uri: string): void;
++    /**
++     * Publish an extension notification (`method` with `params`) to every open
++     * subscription a {@linkcode ListenExtension} declaring `method` accepts.
++     */
++    extension(method: string, params?: JSONRPCNotification['params']): void;
+ }
+ 
+ /** Build a {@linkcode ServerNotifier} over a bus. */
+@@ -114,7 +386,9 @@ export function createServerNotifier(bus: ServerEventBus): ServerNotifier {
+         toolsChanged: () => bus.publish({ kind: 'tools_list_changed' }),
+         promptsChanged: () => bus.publish({ kind: 'prompts_list_changed' }),
+         resourcesChanged: () => bus.publish({ kind: 'resources_list_changed' }),
+-        resourceUpdated: (uri: string) => bus.publish({ kind: 'resource_updated', uri })
++        resourceUpdated: (uri: string) => bus.publish({ kind: 'resource_updated', uri }),
++        extension: (method: string, params?: JSONRPCNotification['params']) =>
++            bus.publish({ kind: 'extension', method, ...(params !== undefined && { params }) })
+     };
+ }
+ 
+@@ -123,7 +397,8 @@ export function createServerNotifier(bus: ServerEventBus): ServerNotifier {
+  *
+  * Pure: no I/O, no mutation. The filter governs ONLY the four
+  * subscription-gated change types — non-gated notifications never reach the
+- * bus and are not modeled here.
++ * bus and are not modeled here. An `extension` event never matches the core
++ * filter; {@linkcode ListenExtension.accepts} decides those.
+  *
+  * `resource_updated` matches only when `resourceSubscriptions` is present and
+  * contains the event's URI exactly (per the spec: "for these resource URIs").
+@@ -142,6 +417,9 @@ export function listenFilterAccepts(filter: SubscriptionFilter, event: ServerEve
+         case 'resource_updated': {
+             return filter.resourceSubscriptions !== undefined && filter.resourceSubscriptions.includes(event.uri);
+         }
++        case 'extension': {
++            return false;
++        }
+     }
+ }
+ 
+@@ -194,5 +472,8 @@ export function serverEventToNotification(event: ServerEvent): { method: string;
+         case 'resource_updated': {
+             return { method: 'notifications/resources/updated', params: { ...event.params, uri: event.uri } };
+         }
++        case 'extension': {
++            return { method: event.method, ...(event.params !== undefined && { params: event.params }) };
++        }
+     }
+ }
+diff --git a/packages/server/test/server/createMcpHandler.test.ts b/packages/server/test/server/createMcpHandler.test.ts
+index 6288332..999bfc8 100644
+--- a/packages/server/test/server/createMcpHandler.test.ts
++++ b/packages/server/test/server/createMcpHandler.test.ts
+@@ -915,6 +915,28 @@ describe('createMcpHandler — handler faces', () => {
+ });
+ 
+ describe('createMcpHandler — close()', () => {
++    it('lets in-flight and subsequent tools finish after subscriptionShutdown', async () => {
++        const shutdown = new AbortController();
++        const { factory } = testFactory();
++        const handler = createMcpHandler(
++            ctx => {
++                const server = factory(ctx);
++                server.registerTool('drain', { inputSchema: z.object({}) }, async () => {
++                    shutdown.abort();
++                    return { content: [{ type: 'text', text: 'drained' }] };
++                });
++                return server;
++            },
++            { subscriptionShutdown: shutdown.signal }
++        );
++
++        const active = await handler.fetch(postRequest(modernToolsCall('drain', {})));
++        expect(await active.json()).toMatchObject({ result: { content: [{ text: 'drained' }] } });
++        const late = await handler.fetch(postRequest(modernToolsCall('echo', { text: 'late' })));
++        expect(await late.json()).toMatchObject({ result: { content: [{ text: 'late' }] } });
++        await handler.close();
++    });
++
+     it('aborts in-flight modern exchanges and refuses further requests', async () => {
+         const { factory } = testFactory();
+         const handler = createMcpHandler(factory);
+diff --git a/packages/server/test/server/createMcpHandlerListen.test.ts b/packages/server/test/server/createMcpHandlerListen.test.ts
+index 579e61d..0857a48 100644
+--- a/packages/server/test/server/createMcpHandlerListen.test.ts
++++ b/packages/server/test/server/createMcpHandlerListen.test.ts
+@@ -228,40 +228,53 @@ describe('createMcpHandler — subscriptions/listen', () => {
+         await handler.close();
+     });
+ 
+-    it('handler.close() emits the empty subscriptions/listen result, then closes the stream (graceful-close signal)', async () => {
+-        const handler = createMcpHandler(trivialFactory(), { keepAliveMs: 0 });
+-        const response = await handler.fetch(listenRequest(1, { toolsListChanged: true }));
+-        const reader = response.body!.getReader();
+-        // First frame is the ack.
+-        await reader.read();
+-        await handler.close();
+-        // Graceful-close termination: the SubscriptionsListenResult is the
+-        // final SSE frame, then the stream ends.
+-        let resultFrame: unknown;
+-        for (;;) {
+-            const { done, value } = await reader.read();
+-            if (done) break;
+-            const text = new TextDecoder().decode(value);
+-            const dataLine = text.split('\n').find(l => l.startsWith('data: '));
+-            if (dataLine) {
+-                const message = JSON.parse(dataLine.slice(6)) as Record<string, unknown>;
+-                if ('result' in message) resultFrame = message;
+-            }
+-        }
+-        expect(resultFrame).toEqual({
+-            jsonrpc: '2.0',
+-            id: 1,
+-            result: {
+-                resultType: 'complete',
+-                _meta: {
+-                    'io.modelcontextprotocol/subscriptionId': 1,
+-                    // #3002: the close result carries the serving instance's
+-                    // identity like every other result (SubscriptionsListenResultMetaObject
+-                    // extends ResultMetaObject).
+-                    'io.modelcontextprotocol/serverInfo': { name: 'listen-test-server', version: '1.0.0' }
++    it.each(['close', 'signal'])('cancels then completes live subscriptions on shutdown via %s', async mode => {
++        const shutdown = new AbortController();
++        const handler = createMcpHandler(trivialFactory(), { keepAliveMs: 0, subscriptionShutdown: shutdown.signal });
++        const response = await handler.fetch(listenRequest(0, { toolsListChanged: true }));
++        if (mode === 'signal') shutdown.abort();
++        else await handler.close();
++
++        expect(await readMessages(response, Infinity)).toEqual([
++            expect.objectContaining({ method: 'notifications/subscriptions/acknowledged' }),
++            {
++                jsonrpc: '2.0',
++                method: 'notifications/cancelled',
++                params: { requestId: 0, _meta: { [SUBSCRIPTION_ID_META_KEY]: 0 } }
++            },
++            {
++                jsonrpc: '2.0',
++                id: 0,
++                result: {
++                    resultType: 'complete',
++                    _meta: {
++                        [SUBSCRIPTION_ID_META_KEY]: 0,
++                        'io.modelcontextprotocol/serverInfo': { name: 'listen-test-server', version: '1.0.0' }
++                    }
+                 }
+             }
+-        });
++        ]);
++        await handler.close();
++    });
++
++    it('refuses new listens before the factory runs when subscriptionShutdown is already aborted', async () => {
++        const factory = vi.fn(trivialFactory());
++        const handler = createMcpHandler(factory, { subscriptionShutdown: AbortSignal.abort() });
++        const response = await handler.fetch(listenRequest('late', { toolsListChanged: true }));
++        expect(response.status).toBe(503);
++        expect(await response.json()).toMatchObject({ id: 'late', error: { code: -32_000 } });
++        expect(factory).not.toHaveBeenCalled();
++        await handler.close();
++    });
++
++    it('sends no teardown frames after a client disconnects', async () => {
++        const controller = new AbortController();
++        const handler = createMcpHandler(trivialFactory(), { keepAliveMs: 0 });
++        const request = new Request(listenRequest(1, { toolsListChanged: true }), { signal: controller.signal });
++        const response = await handler.fetch(request);
++        controller.abort();
++        await handler.close();
++        expect(await readMessages(response, Infinity)).toMatchObject([{ method: 'notifications/subscriptions/acknowledged' }]);
+     });
+ 
+     it('acks and closes when capabilities honor nothing, instead of holding the stream', async () => {
+diff --git a/packages/server/test/server/listenExtensions.test.ts b/packages/server/test/server/listenExtensions.test.ts
+new file mode 100644
+index 0000000..eb8c9b4
+--- /dev/null
++++ b/packages/server/test/server/listenExtensions.test.ts
+@@ -0,0 +1,523 @@
++/**
++ * `listenExtensions` — extension fields of the `subscriptions/listen` filter
++ * (for example the Tasks extension's `taskIds`) on both serving entries.
++ *
++ * Covers: the extension's honored fields in the ack and on the subscription
++ * record, delivery of extension events filtered per subscription, core
++ * capability narrowing that an extension cannot undo, a throwing `honor()`
++ * (ack without its fields, core still served, its events not delivered,
++ * reported), `validate()` rejecting with -32602, and stdio routing of an
++ * instance's extension notifications.
++ */
++import type { JSONRPCMessage, JSONRPCNotification, JSONRPCRequest, Transport } from '@modelcontextprotocol/core-internal';
++import {
++    CLIENT_CAPABILITIES_META_KEY,
++    CLIENT_INFO_META_KEY,
++    InMemoryTransport,
++    PROTOCOL_VERSION_META_KEY,
++    ProtocolError,
++    SUBSCRIPTION_ID_META_KEY
++} from '@modelcontextprotocol/core-internal';
++import { describe, expect, it, vi } from 'vitest';
++import * as z from 'zod/v4';
++
++import { createMcpHandler } from '../../src/server/createMcpHandler';
++import { McpServer } from '../../src/server/mcp';
++import type { ListenExtension } from '../../src/server/serverEventBus';
++import { serveStdio } from '../../src/server/serveStdio';
++
++const MODERN_REVISION = '2026-07-28';
++const ENVELOPE = {
++    [PROTOCOL_VERSION_META_KEY]: MODERN_REVISION,
++    [CLIENT_INFO_META_KEY]: { name: 'listen-extensions-test', version: '1' },
++    [CLIENT_CAPABILITIES_META_KEY]: {}
++};
++const TASK_STATUS = 'notifications/tasks';
++
++/** A Tasks-style extension: honors `taskIds`, delivers status events for those tasks. */
++function tasksExtension(overrides: Partial<ListenExtension> = {}): ListenExtension {
++    return {
++        name: 'tasks',
++        methods: [TASK_STATUS],
++        validate: requested =>
++            requested.taskIds === undefined || (Array.isArray(requested.taskIds) && requested.taskIds.every(id => typeof id === 'string'))
++                ? undefined
++                : "'taskIds' must be an array of strings",
++        honor: requested => {
++            const taskIds = requested.taskIds;
++            return Array.isArray(taskIds) && taskIds.length > 0 ? { taskIds: [...(taskIds as string[])] } : undefined;
++        },
++        accepts: (honored, event) => (honored.taskIds as string[]).includes(event.params?.taskId as string),
++        ...overrides
++    };
++}
++
++function listenBody(id: string | number, filter: Record<string, unknown>): JSONRPCRequest {
++    return { jsonrpc: '2.0', id, method: 'subscriptions/listen', params: { _meta: ENVELOPE, notifications: filter } };
++}
++
++function listenRequest(id: string | number, filter: Record<string, unknown>): Request {
++    return new Request('http://localhost/mcp', {
++        method: 'POST',
++        headers: {
++            'Content-Type': 'application/json',
++            Accept: 'application/json, text/event-stream',
++            'mcp-protocol-version': MODERN_REVISION,
++            'mcp-method': 'subscriptions/listen'
++        },
++        body: JSON.stringify(listenBody(id, filter))
++    });
++}
++
++/** Incremental SSE reader: `next()` resolves with the next `event: message` payload. */
++function sseReader(response: Response) {
++    const reader = response.body!.getReader();
++    const decoder = new TextDecoder();
++    let buffer = '';
++    const queued: unknown[] = [];
++    return {
++        async next(): Promise<unknown> {
++            while (queued.length === 0) {
++                const { done, value } = await reader.read();
++                if (done) return undefined;
++                buffer += decoder.decode(value, { stream: true });
++                let idx: number;
++                while ((idx = buffer.indexOf('\n\n')) !== -1) {
++                    const frame = buffer.slice(0, idx);
++                    buffer = buffer.slice(idx + 2);
++                    const dataLine = frame.split('\n').find(l => l.startsWith('data: '));
++                    if (dataLine) queued.push(JSON.parse(dataLine.slice(6)));
++                }
++            }
++            return queued.shift();
++        },
++        cancel: () => reader.cancel()
++    };
++}
++
++function httpHandler(listenExtensions: ListenExtension[], errors: Error[] = [], capabilities?: Record<string, unknown>) {
++    return createMcpHandler(
++        () =>
++            new McpServer(
++                { name: 'listen-extensions-server', version: '1' },
++                { capabilities: capabilities ?? { tools: { listChanged: true }, prompts: { listChanged: true } } }
++            ),
++        { keepAliveMs: 0, listenExtensions, onerror: error => errors.push(error) }
++    );
++}
++
++describe('createMcpHandler — listenExtensions', () => {
++    it('checks the original HTTP request and listen envelope, then sends scoped events after ack and stops once', async () => {
++        const first = listenRequest(1, { taskIds: ['shared'] });
++        const seen: Request[] = [];
++        const signals: AbortSignal[] = [];
++        const stopped = vi.fn();
++        const handler = httpHandler([
++            tasksExtension({
++                async honor(requested, _server, context) {
++                    seen.push(context.requestInfo!);
++                    signals.push(context.signal);
++                    await Promise.resolve();
++                    context.onStart(send => {
++                        send({ kind: 'extension', method: TASK_STATUS, params: { taskId: 'denied' } });
++                        send({
++                            kind: 'extension',
++                            method: TASK_STATUS,
++                            params: { taskId: 'shared', n: seen.length, meta: context.request.params?._meta }
++                        });
++                        return stopped;
++                    });
++                    return { taskIds: requested.taskIds };
++                }
++            })
++        ]);
++        const a = sseReader(await handler.fetch(first));
++        const b = sseReader(await handler.fetch(listenRequest(1, { taskIds: ['shared'] })));
++        expect(seen[0]).toBe(first);
++        for (const [index, stream] of [a, b].entries()) {
++            expect(await stream.next()).toMatchObject({ method: 'notifications/subscriptions/acknowledged' });
++            expect(await stream.next()).toMatchObject({
++                method: TASK_STATUS,
++                params: { n: index + 1, meta: ENVELOPE, _meta: { [SUBSCRIPTION_ID_META_KEY]: 1 } }
++            });
++        }
++        await a.cancel();
++        expect(signals.map(signal => signal.aborted)).toEqual([true, false]);
++        expect(stopped).toHaveBeenCalledTimes(1);
++        await handler.close();
++        expect(stopped).toHaveBeenCalledTimes(2);
++        expect(await b.next()).toMatchObject({ method: 'notifications/cancelled', params: { requestId: 1 } });
++        expect(await b.next()).toMatchObject({ id: 1, result: { resultType: 'complete' } });
++    });
++
++    it('stops pending authorization before ack when subscriptions shut down', async () => {
++        const shutdown = new AbortController();
++        const started = vi.fn();
++        const aborted = vi.fn();
++        const extension = tasksExtension({
++            async honor(requested, _server, context) {
++                context.onStart(started);
++                context.signal.addEventListener('abort', aborted);
++                shutdown.abort();
++                return { taskIds: requested.taskIds };
++            }
++        });
++        const handler = createMcpHandler(() => new McpServer({ name: 's', version: '1' }), {
++            listenExtensions: [extension],
++            subscriptionShutdown: shutdown.signal
++        });
++        const pending = await handler.fetch(listenRequest(1, { taskIds: ['a'] }));
++        expect(pending.status).toBe(204);
++        expect(pending.body).toBeNull();
++        expect(aborted).toHaveBeenCalledTimes(1);
++        expect(started).not.toHaveBeenCalled();
++        const late = await handler.fetch(listenRequest(2, { taskIds: ['b'] }));
++        expect(late.status).toBe(503);
++        await handler.close();
++    });
++
++    it('preserves a ProtocolError as HTTP 400 before ack and aborts earlier preparations', async () => {
++        const start = vi.fn();
++        const aborted = vi.fn();
++        const handler = httpHandler([
++            tasksExtension({
++                honor(requested, _, context) {
++                    context.signal.addEventListener('abort', aborted);
++                    context.onStart(start);
++                    return { taskIds: requested.taskIds };
++                }
++            }),
++            tasksExtension({
++                name: 'second',
++                methods: [],
++                async honor() {
++                    throw new ProtocolError(-32021, 'Missing capability', { required: 'tasks' });
++                }
++            })
++        ]);
++        const response = await handler.fetch(listenRequest('scoped', { taskIds: ['a'] }));
++        expect(response.status).toBe(400);
++        expect(await response.json()).toEqual({
++            jsonrpc: '2.0',
++            id: 'scoped',
++            error: { code: -32021, message: 'Missing capability', data: { required: 'tasks' } }
++        });
++        expect(start).not.toHaveBeenCalled();
++        expect(aborted).toHaveBeenCalledTimes(1);
++        await handler.close();
++    });
++
++    it('acks the extension fields and delivers extension events only for the honored task ids', async () => {
++        const handler = httpHandler([tasksExtension()]);
++        const stream = sseReader(await handler.fetch(listenRequest(1, { toolsListChanged: true, taskIds: ['t1'] })));
++        expect(await stream.next()).toEqual({
++            jsonrpc: '2.0',
++            method: 'notifications/subscriptions/acknowledged',
++            params: { _meta: { [SUBSCRIPTION_ID_META_KEY]: 1 }, notifications: { toolsListChanged: true, taskIds: ['t1'] } }
++        });
++
++        handler.notify.extension(TASK_STATUS, { taskId: 't2', status: 'working' });
++        handler.notify.extension('notifications/unclaimed', { taskId: 't1' });
++        handler.notify.extension(TASK_STATUS, { taskId: 't1', status: 'completed' });
++        handler.notify.toolsChanged();
++
++        expect(await stream.next()).toEqual({
++            jsonrpc: '2.0',
++            method: TASK_STATUS,
++            params: { taskId: 't1', status: 'completed', _meta: { [SUBSCRIPTION_ID_META_KEY]: 1 } }
++        });
++        expect((await stream.next()) as { method: string }).toMatchObject({ method: 'notifications/tools/list_changed' });
++        await stream.cancel();
++        await handler.close();
++    });
++
++    it('keeps a stream open on extension fields alone', async () => {
++        const handler = httpHandler([tasksExtension()]);
++        const stream = sseReader(await handler.fetch(listenRequest('only-tasks', { taskIds: ['t1'] })));
++        expect(await stream.next()).toMatchObject({ params: { notifications: { taskIds: ['t1'] } } });
++        handler.notify.extension(TASK_STATUS, { taskId: 't1' });
++        expect(await stream.next()).toMatchObject({ method: TASK_STATUS, params: { taskId: 't1' } });
++        await stream.cancel();
++        await handler.close();
++    });
++
++    it('does not let an extension honor a core field the capabilities deny', async () => {
++        const errors: Error[] = [];
++        const greedy = tasksExtension({
++            name: 'greedy',
++            honor: requested => ({ resourcesListChanged: true, taskIds: requested.taskIds })
++        });
++        const handler = httpHandler([greedy], errors);
++        const stream = sseReader(await handler.fetch(listenRequest(2, { resourcesListChanged: true, taskIds: ['t1'] })));
++        expect(await stream.next()).toMatchObject({ params: { notifications: { taskIds: ['t1'] } } });
++        expect(errors.map(e => e.message)).toEqual([
++            "subscriptions/listen: extension 'greedy' cannot honor 'resourcesListChanged'; the field is dropped"
++        ]);
++        await stream.cancel();
++        await handler.close();
++    });
++
++    it('a throwing honor() drops its fields from the ack and the record, serves core, and reports', async () => {
++        const errors: Error[] = [];
++        const broken = tasksExtension({
++            name: 'broken',
++            honor: () => {
++                throw new Error('boom');
++            }
++        });
++        const handler = httpHandler([broken], errors);
++        const stream = sseReader(await handler.fetch(listenRequest(3, { toolsListChanged: true, taskIds: ['t1'] })));
++        expect(await stream.next()).toMatchObject({ params: { notifications: { toolsListChanged: true } } });
++        expect(errors.map(e => e.message)).toEqual([
++            "subscriptions/listen: extension 'broken' honor() threw; its fields are not honored: boom"
++        ]);
++
++        // Its events are not delivered on this subscription; core events are.
++        handler.notify.extension(TASK_STATUS, { taskId: 't1' });
++        handler.notify.toolsChanged();
++        expect(await stream.next()).toMatchObject({ method: 'notifications/tools/list_changed' });
++        await stream.cancel();
++        await handler.close();
++    });
++
++    it('rejects a malformed extension field with -32602 before the ack', async () => {
++        const handler = httpHandler([tasksExtension()]);
++        const response = await handler.fetch(listenRequest(4, { toolsListChanged: true, taskIds: 'not-an-array' }));
++        expect(await response.json()).toEqual({
++            jsonrpc: '2.0',
++            id: 4,
++            error: { code: -32_602, message: "Invalid params: 'taskIds' must be an array of strings" }
++        });
++        await handler.close();
++    });
++
++    it('refuses an extension that declares a core notification or a method another extension declares', () => {
++        expect(() => httpHandler([tasksExtension({ methods: ['notifications/tools/list_changed'] })])).toThrow(
++            "listenExtensions: extension 'tasks' cannot declare the core notification notifications/tools/list_changed"
++        );
++        expect(() => httpHandler([tasksExtension(), tasksExtension({ name: 'copy' })])).toThrow(
++            `listenExtensions: ${TASK_STATUS} is declared by both 'tasks' and 'copy'`
++        );
++    });
++
++    it('without listenExtensions, unknown filter fields are still dropped from the ack', async () => {
++        const handler = httpHandler([]);
++        const stream = sseReader(await handler.fetch(listenRequest(5, { toolsListChanged: true, taskIds: ['t1'] })));
++        expect(await stream.next()).toMatchObject({ params: { notifications: { toolsListChanged: true } } });
++        await stream.cancel();
++        await handler.close();
++    });
++});
++
++describe('serveStdio — listenExtensions', () => {
++    async function bootModern(listenExtensions: ListenExtension[]) {
++        const [peerTx, wireTx] = InMemoryTransport.createLinkedPair();
++        const inbound: JSONRPCMessage[] = [];
++        peerTx.onmessage = m => inbound.push(m);
++        await peerTx.start();
++
++        let server!: McpServer;
++        const handle = serveStdio(
++            () => {
++                server = new McpServer({ name: 's', version: '1' });
++                server.registerTool('a', { inputSchema: z.object({}) }, async () => ({ content: [] }));
++                return server;
++            },
++            { transport: wireTx as Transport, listenExtensions }
++        );
++        await peerTx.send({ jsonrpc: '2.0', id: 'pin', method: 'tools/list', params: { _meta: ENVELOPE } });
++        await new Promise(r => setTimeout(r, 10));
++        inbound.length = 0;
++        const flush = () => new Promise(r => setTimeout(r, 10));
++        const send = (m: JSONRPCRequest | JSONRPCNotification) => peerTx.send(m);
++        return { handle, server: () => server, inbound, send, flush, disconnect: () => peerTx.close() };
++    }
++
++    it('preserves a ProtocolError on stdio and closes only the affected producer on cancellation', async () => {
++        const stop = vi.fn();
++        const { send, inbound, flush, disconnect, handle } = await bootModern([
++            tasksExtension({
++                async honor(requested, _server, context) {
++                    if (context.request.id === 0) throw new ProtocolError(-32021, 'Missing capability', { required: 'tasks' });
++                    context.onStart(push => {
++                        push({ kind: 'extension', method: TASK_STATUS, params: { taskId: 'a', source: context.request.id } });
++                        return () => stop(context.request.id);
++                    });
++                    return { taskIds: requested.taskIds };
++                }
++            })
++        ]);
++        for (const id of [0, 1, 2]) {
++            await send(listenBody(id, { taskIds: ['a'] }));
++            await flush();
++        }
++        expect(inbound).toMatchObject([
++            { id: 0, error: { code: -32021, message: 'Missing capability', data: { required: 'tasks' } } },
++            ...[1, 2].flatMap(id => [
++                { method: 'notifications/subscriptions/acknowledged' },
++                { method: TASK_STATUS, params: { source: id, _meta: { [SUBSCRIPTION_ID_META_KEY]: id } } }
++            ])
++        ]);
++        await send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
++        await flush();
++        expect(stop.mock.calls).toEqual([[2]]);
++        await disconnect();
++        await handle.close();
++        expect(stop.mock.calls).toEqual([[2], [1]]);
++    });
++
++    it('completes an empty listen after acknowledgment and never starts a producer', async () => {
++        const start = vi.fn();
++        const { send, inbound, flush, handle } = await bootModern([
++            tasksExtension({
++                honor(_requested, _server, context) {
++                    context.onStart(start);
++                    return undefined;
++                }
++            })
++        ]);
++        await send(listenBody('empty', { taskIds: ['a'] }));
++        await flush();
++        await handle.close();
++        expect(start).not.toHaveBeenCalled();
++        expect(inbound).toMatchObject([
++            { method: 'notifications/subscriptions/acknowledged', params: { notifications: {} } },
++            { id: 'empty', result: { resultType: 'complete', _meta: { [SUBSCRIPTION_ID_META_KEY]: 'empty' } } }
++        ]);
++    });
++
++    it('closes an acknowledged stdio listen during write backpressure without starting the producer', async () => {
++        const [peer, wire] = InMemoryTransport.createLinkedPair();
++        const inbound: JSONRPCMessage[] = [];
++        peer.onmessage = frame => inbound.push(frame);
++        await peer.start();
++        let drain!: () => void;
++        const blocked = new Promise<void>(resolve => {
++            drain = resolve;
++        });
++        const send = wire.send.bind(wire);
++        wire.send = async frame => {
++            await send(frame);
++            if ('method' in frame && frame.method === 'notifications/subscriptions/acknowledged') await blocked;
++        };
++        const start = vi.fn();
++        const extension = tasksExtension({
++            honor(requested, _server, context) {
++                context.onStart(start);
++                return { taskIds: requested.taskIds };
++            }
++        });
++        const handle = serveStdio(() => new McpServer({ name: 's', version: '1' }), {
++            transport: wire,
++            listenExtensions: [extension]
++        });
++        await peer.send(listenBody('slow', { taskIds: ['a'] }));
++        await vi.waitFor(() => expect(inbound).toHaveLength(1));
++        const closing = handle.close();
++        await Promise.resolve();
++        drain();
++        await closing;
++        expect(start).not.toHaveBeenCalled();
++        expect(inbound).toMatchObject([
++            { method: 'notifications/subscriptions/acknowledged' },
++            { method: 'notifications/cancelled', params: { requestId: 'slow' } },
++            { id: 'slow', result: { resultType: 'complete' } }
++        ]);
++    });
++
++    it('can cancel pending stdio authorization without waiting for it to finish', async () => {
++        let resume!: () => void;
++        const waiting = new Promise<void>(resolve => {
++            resume = resolve;
++        });
++        const aborted = vi.fn();
++        const start = vi.fn();
++        const { send, inbound, flush, handle } = await bootModern([
++            tasksExtension({
++                async honor(requested, _server, context) {
++                    context.signal.addEventListener('abort', aborted);
++                    if ((requested.taskIds as string[])[0] === 'new') return { taskIds: requested.taskIds };
++                    context.onStart(start);
++                    await waiting;
++                    return { taskIds: requested.taskIds };
++                }
++            })
++        ]);
++        await send(listenBody(5, { taskIds: ['a'] }));
++        await send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 5 } });
++        await flush();
++        expect(aborted).toHaveBeenCalledTimes(1);
++        await send(listenBody(5, { taskIds: ['new'] }));
++        await flush();
++        resume();
++        await flush();
++        expect(start).not.toHaveBeenCalled();
++        await handle.close();
++        expect(inbound).toMatchObject([
++            { method: 'notifications/subscriptions/acknowledged', params: { notifications: { taskIds: ['new'] } } },
++            { method: 'notifications/cancelled', params: { requestId: 5 } },
++            { id: 5, result: { resultType: 'complete' } }
++        ]);
++    });
++
++    it("acks the extension fields and routes the instance's extension notifications per subscription", async () => {
++        const { handle, server, inbound, send, flush } = await bootModern([tasksExtension()]);
++        await send(listenBody(1, { taskIds: ['t1'] }));
++        await send(listenBody(2, { taskIds: ['t2'] }));
++        await flush();
++        expect(inbound).toEqual([
++            {
++                jsonrpc: '2.0',
++                method: 'notifications/subscriptions/acknowledged',
++                params: { _meta: { [SUBSCRIPTION_ID_META_KEY]: 1 }, notifications: { taskIds: ['t1'] } }
++            },
++            {
++                jsonrpc: '2.0',
++                method: 'notifications/subscriptions/acknowledged',
++                params: { _meta: { [SUBSCRIPTION_ID_META_KEY]: 2 }, notifications: { taskIds: ['t2'] } }
++            }
++        ]);
++        inbound.length = 0;
++
++        await server().server.notification({ method: TASK_STATUS, params: { taskId: 't2', status: 'working' } });
++        await server().server.notification({ method: TASK_STATUS, params: { taskId: 't3', status: 'working' } });
++        await flush();
++        expect(inbound).toEqual([
++            {
++                jsonrpc: '2.0',
++                method: TASK_STATUS,
++                params: { taskId: 't2', status: 'working', _meta: { [SUBSCRIPTION_ID_META_KEY]: 2 } }
++            }
++        ]);
++        await handle.close();
++    });
++
++    it('a throwing honor() acks core only and its notifications are not delivered', async () => {
++        const broken = tasksExtension({
++            honor: () => {
++                throw new Error('boom');
++            }
++        });
++        const { handle, server, inbound, send, flush } = await bootModern([broken]);
++        await send(listenBody(1, { toolsListChanged: true, taskIds: ['t1'] }));
++        await flush();
++        expect(inbound).toHaveLength(1);
++        expect((inbound[0] as JSONRPCNotification).params?.notifications).toEqual({ toolsListChanged: true });
++        inbound.length = 0;
++        await server().server.notification({ method: TASK_STATUS, params: { taskId: 't1' } });
++        server().sendToolListChanged();
++        await flush();
++        expect(inbound.map(m => (m as JSONRPCNotification).method)).toEqual(['notifications/tools/list_changed']);
++        await handle.close();
++    });
++
++    it('rejects a malformed extension field with -32602', async () => {
++        const { handle, inbound, send, flush } = await bootModern([tasksExtension()]);
++        await send(listenBody(9, { taskIds: [1, 2] }));
++        await flush();
++        expect(inbound).toEqual([
++            { jsonrpc: '2.0', id: 9, error: { code: -32_602, message: "Invalid params: 'taskIds' must be an array of strings" } }
++        ]);
++        await handle.close();
++    });
++});
+diff --git a/packages/server/test/server/serveStdioListen.test.ts b/packages/server/test/server/serveStdioListen.test.ts
+index c084f87..f848022 100644
+--- a/packages/server/test/server/serveStdioListen.test.ts
++++ b/packages/server/test/server/serveStdioListen.test.ts
+@@ -4,8 +4,7 @@
+  * Covers ack-first on the single channel, subscription-id stamping, the
+  * pinned instance's send*ListChanged() feeding the connection's listen
+  * router (era-gated; legacy unchanged), inbound cancel hardening, and the
+- * graceful-close path (one empty `subscriptions/listen` result per
+- * subscription id on `handle.close()`).
++ * graceful-close path (cancellation and completion per live subscription).
+  */
+ import type { JSONRPCMessage, JSONRPCNotification, JSONRPCRequest, Transport } from '@modelcontextprotocol/core-internal';
+ import {
+@@ -108,27 +107,33 @@ describe('serveStdio — subscriptions/listen', () => {
+         await flush();
+         expect(inbound).toEqual([]);
+         await handle.close();
++        expect(inbound).toEqual([]);
+     });
+ 
+-    it('handle.close() emits one empty subscriptions/listen result per active subscription id (graceful-close signal)', async () => {
++    it('handle.close() cancels and completes each live listen in order', async () => {
+         const { handle, inbound, send, flush } = await bootModern();
+-        await send(listenReq('s1', { toolsListChanged: true }));
+-        await send(listenReq('s2', { promptsListChanged: true }));
++        const ids = ['s1', 0];
++        for (const id of ids) await send(listenReq(id, { toolsListChanged: true }));
+         await flush();
+         inbound.length = 0;
+         await handle.close();
+-        // The spec's SubscriptionsListenResult — one per subscription id, then
+-        // the wire closes. No notifications/cancelled (the pre-#2953 path).
+-        const results = inbound.filter(m => 'result' in m) as { id: unknown; result: unknown }[];
+-        expect(results.map(m => m.id)).toEqual(['s1', 's2']);
+-        // #3002: each close result carries the serving instance's identity
+-        // (SubscriptionsListenResultMetaObject extends ResultMetaObject).
+-        const serverInfo = { name: 's', version: '1' };
+-        expect(results.map(m => m.result)).toEqual([
+-            { resultType: 'complete', _meta: { [SUBSCRIPTION_ID_META_KEY]: 's1', 'io.modelcontextprotocol/serverInfo': serverInfo } },
+-            { resultType: 'complete', _meta: { [SUBSCRIPTION_ID_META_KEY]: 's2', 'io.modelcontextprotocol/serverInfo': serverInfo } }
+-        ]);
+-        expect(inbound.some(m => (m as JSONRPCNotification).method === 'notifications/cancelled')).toBe(false);
++        expect(inbound).toEqual(
++            ids.flatMap(id => [
++                {
++                    jsonrpc: '2.0',
++                    method: 'notifications/cancelled',
++                    params: { requestId: id, _meta: { [SUBSCRIPTION_ID_META_KEY]: id } }
++                },
++                {
++                    jsonrpc: '2.0',
++                    id,
++                    result: {
++                        resultType: 'complete',
++                        _meta: { [SUBSCRIPTION_ID_META_KEY]: id, 'io.modelcontextprotocol/serverInfo': { name: 's', version: '1' } }
++                    }
++                }
++            ])
++        );
+     });
+ 
+     it('refuses pre-ack with -32603 when at capacity', async () => {
+@@ -234,13 +239,17 @@ describe('serveStdio — subscriptions/listen', () => {
+ });
+ 
+ describe('StdioListenRouter — capability gate', () => {
+-    it('serve() throws before setServerCapabilities() (refuses to honor a filter without capabilities)', () => {
++    it('serve() throws before setServerCapabilities() (refuses to honor a filter without capabilities)', async () => {
+         const router = new StdioListenRouter();
+-        expect(() => router.serve(listenReq(1, { toolsListChanged: true }))).toThrow(/before setServerCapabilities/);
++        let ack: unknown;
++        const send = async (notification: unknown) => {
++            ack = notification;
++        };
++        await expect(router.serve(listenReq(1, { toolsListChanged: true }), send)).rejects.toThrow(/before setServerCapabilities/);
+         // Once capabilities are supplied (as serveStdio does at modern-instance
+         // construction) the same call succeeds and narrows.
+         router.setServerCapabilities({ tools: { listChanged: true } });
+-        const ack = router.serve(listenReq(1, { toolsListChanged: true, promptsListChanged: true }));
++        await router.serve(listenReq(1, { toolsListChanged: true, promptsListChanged: true }), send);
+         expect(ack).toMatchObject({
+             method: 'notifications/subscriptions/acknowledged',
+             params: { notifications: { toolsListChanged: true } }

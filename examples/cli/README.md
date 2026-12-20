@@ -1,24 +1,24 @@
 # example-cli
 
-Argsbarg npm CLI template (npx, MCP, HTTP; options and flags only).
+Argsbarg npm CLI template with flag-based commands, a REST API, JSON-RPC methods, and an MCP stdio server.
 
 ## Installation
 
 Requires Node 22.18.0 or later.
 
-Run without installing:
+Once the package is published to npm, try it without installing.
 
 ```bash
 npx example-cli --help
 ```
 
-Or install globally:
+Or install it globally.
 
 ```bash
 npm install -g example-cli
 ```
 
-Shell completions: `example-cli completion zsh --help` (also bash and fish).
+For shell completions, see `example-cli completion zsh --help`. Bash and fish are also supported.
 
 ## Commands
 
@@ -28,8 +28,9 @@ Shell completions: `example-cli completion zsh --help` (also bash and fish).
 ### Built-in commands
 
 - `example-cli completion` — Print shell tab-completion scripts (bash, zsh, fish).
-- `example-cli serve` — Start every configured HTTP mount.
+- `example-cli serve` — Start the REST and JSON-RPC HTTP mounts.
 - `example-cli serve http` — Start only the REST HTTP mount.
+- `example-cli serve rpc` — Start only the JSON-RPC HTTP mount.
 - `example-cli serve mcp --stdio` — Start the MCP stdio server.
 - `example-cli version` — Display version information.
 
@@ -42,17 +43,22 @@ example-cli serve
 example-cli serve mcp --stdio
 ```
 
-## AI Agent & MCP Integration
+## MCP and agent skills
 
-The example enables completion, version, independent MCP, REST, and JSON-RPC declarations.
+Configure a client using MCP `2026-07-28` to launch the installed CLI over stdio.
 
-- **MCP server**: add `{ "command": "npx", "args": ["-y", "example-cli", "serve", "mcp", "--stdio"] }` to your client's MCP config.
-- **Agent skill**: `skills/example-cli/SKILL.md`; copy it into your agent's skill directory.
+```json
+{ "command": "example-cli", "args": ["serve", "mcp", "--stdio"] }
+```
+
+For a published npm package, you can use `npx` as the command with `["-y", "example-cli", "serve", "mcp", "--stdio"]` as the arguments.
+
+Copy the [example agent skill](skills/example-cli/SKILL.md) into your agent's skill directory for CLI usage guidance.
 
 
 ## Development
 
-Requires Node ≥ 22.18 and [just](https://just.systems):
+Development requires Node 22.18.0 or later and [just](https://just.systems).
 
 ```bash
 just setup             # npm install

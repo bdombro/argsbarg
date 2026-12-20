@@ -9,11 +9,13 @@ import {
   type JSONRPCMessage,
   ProtocolErrorCode,
   specTypeSchemas,
-} from "@modelcontextprotocol/server";
-import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+} from "#mcp-server";
+import { serveStdio, StdioServerTransport } from "#mcp-server/stdio";
 import { type Readable, Writable } from "node:stream";
+import { processEnvView } from "../cli/bind.ts";
 import { invocationScopeState } from "../runtime/invocation-scope.ts";
 import { createMcpSdkServer, type McpSdkServerOptions } from "./sdk-server.ts";
+import { createMcpTaskListenExtension } from "./tasks.ts";
 
 export type { McpProgressLocals } from "./sdk-server.ts";
 
@@ -25,6 +27,10 @@ export interface McpStdioOptions<Seed extends object> extends McpSdkServerOption
   readonly stdout?: Writable;
   /** Optional signal that closes this connection and its requests. */
   readonly signal?: AbortSignal;
+  /** Requests an orderly server shutdown while the connection can still send terminal frames. */
+  readonly shutdown?: AbortSignal;
+  /** Creates fresh framework locals for a task subscription. */
+  readonly createListenLocals?: () => Seed;
   /** Optional diagnostic lifecycle sink. */
   readonly emitLifecycle?: (message: string, action: string) => void;
 }
@@ -95,6 +101,16 @@ export async function serveMcpStdio<Seed extends object>(
     },
   });
   const transport = new RequestIsolatedStdio(input, output);
+  const taskListen = options.tasks === undefined ? undefined : createMcpTaskListenExtension(
+    options.tasks,
+    ({ signal }) => ({
+      source: "local",
+      surface: "mcp",
+      env: processEnvView(),
+      signal,
+      locals: options.createListenLocals?.() ?? {},
+    }),
+  );
   let resolveClosed: () => void = () => {};
   let rejectClosed: (error: unknown) => void = () => {};
   const closed = new Promise<void>((resolve, reject) => {
@@ -106,6 +122,7 @@ export async function serveMcpStdio<Seed extends object>(
   const handle = serveStdio(() => createMcpSdkServer(options), {
     transport,
     legacy: "reject",
+    ...(taskListen === undefined ? {} : { listenExtensions: [taskListen] }),
     onerror: (error) => {
       process.stderr.write(`MCP stdio: ${error.message}\n`);
     },
@@ -116,10 +133,15 @@ export async function serveMcpStdio<Seed extends object>(
     resolveClosed();
   };
 
-  /** Closes SDK dispatch and wakes the launcher after a stream or lifecycle failure. */
+  /** Lets the SDK terminate active subscriptions before closing the transport. */
+  function stop(): void {
+    void handle.close().then(resolveClosed, rejectClosed);
+  }
+
+  /** Records a stream or lifecycle failure before closing SDK dispatch. */
   function fail(error: unknown): void {
     failure ??= asError(error);
-    void handle.close().then(resolveClosed, rejectClosed);
+    stop();
   }
 
   /** Converts the launcher abort into the same owned-transport shutdown path. */
@@ -129,6 +151,8 @@ export async function serveMcpStdio<Seed extends object>(
 
   input.on("error", fail);
   output.on("error", fail);
+  if (options.shutdown?.aborted) stop();
+  else options.shutdown?.addEventListener("abort", stop, { once: true });
   if (options.signal?.aborted) abort();
   else options.signal?.addEventListener("abort", abort, { once: true });
   try {
@@ -138,6 +162,7 @@ export async function serveMcpStdio<Seed extends object>(
     options.emitLifecycle?.("MCP stdio adapter stopped", "mcp.server.stop");
   } finally {
     options.signal?.removeEventListener("abort", abort);
+    options.shutdown?.removeEventListener("abort", stop);
     try {
       await handle.close();
     } finally {

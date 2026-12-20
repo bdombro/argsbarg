@@ -99,12 +99,14 @@ export type {
   McpHttpMiddlewareContext,
   McpHttpMiddlewareResult,
 } from "./mcp/http.ts";
+export type { McpPromptRegistration, McpPromptResult, McpPromptSpec } from "./mcp/prompts.ts";
+export { prompt } from "./mcp/prompts.ts";
 export type {
   McpToolResult,
   McpToolSpec,
 } from "./mcp/registry.ts";
 export { tool } from "./mcp/registry.ts";
-export type { McpResource } from "./mcp/resources.ts";
+export type { McpResource, McpResourceReadContext } from "./mcp/resources.ts";
 export { isMcpTaskInputResponse } from "./mcp/task-payloads.ts";
 export type {
   McpTask,

@@ -3,11 +3,15 @@ Focused tests for MCP Tasks capability negotiation, app-owned provider routing, 
 The fixtures own task state so Argsbarg can be checked as a wire and policy adapter only.
 */
 
+import { CLIENT_CAPABILITIES_META_KEY, type ListenContext, McpServer, ProtocolErrorCode } from "#mcp-server";
+import { serveStdio, StdioServerTransport } from "#mcp-server/stdio";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
 import { z } from "zod";
 import type { InvocationBase } from "../core/invocation.ts";
@@ -17,9 +21,12 @@ import { dispatchMcpRequest } from "./dispatcher.ts";
 import { createMcpHttpMount } from "./http.ts";
 import { encodeMcpName, type McpRequest, type McpResultResponse, type McpServerInfo } from "./protocol.ts";
 import { createMcpRegistry, type McpRegistry, tool } from "./registry.ts";
+import { createMcpResources } from "./resources.ts";
 import type { McpProgressLocals } from "./stdio.ts";
 import { isMcpTaskInputResponse } from "./task-payloads.ts";
 import {
+  createMcpSdkTasksExtension,
+  createMcpTaskListenExtension,
   createMcpTaskRuntime,
   MCP_TASKS_EXTENSION,
   type McpTask,
@@ -38,6 +45,9 @@ const TASK_CAPABILITIES = {
     [MCP_TASKS_EXTENSION]: {},
   },
 } as const;
+
+/** Tasks fixtures expose no fixed guides. */
+const NO_RESOURCES = createMcpResources([]);
 
 /** One valid app-owned working task. */
 const WORKING_TASK: McpTask = {
@@ -153,6 +163,7 @@ describe("MCP Tasks provider", () => {
     try {
       const file = join(directory, "task.json");
       const taskId = randomUUID();
+      let queued = 0;
       const approval = {
         method: "elicitation/create",
         params: {
@@ -204,40 +215,81 @@ describe("MCP Tasks provider", () => {
         };
         const tasks = createMcpTaskRuntime({ provider });
         const registry = createMcpRegistry([
-          tool<{ caller: string }>()({
+          tool<McpProgressLocals & { caller: string }>()({
             name: "approval",
             description: "Starts an approval task",
             inputSchema: z.object({}),
             outputSchema: output,
-            handler: ({ mcp, locals }) =>
-              mcp.tasks.reference(save(locals.caller, {
+            /** Saves the task before returning its SDK handle. */
+            handler: ({ mcp, locals }) => {
+              if (!mcp.tasks.available) throw new McpTasksRequiredError();
+              queued++;
+              return mcp.tasks.reference(save(locals.caller, {
                 ...WORKING_TASK, taskId, status: "input_required", inputRequests: { approval },
-              })),
+              }));
+            },
           }),
         ]);
-        return { tasks, registry };
+        return createMcpHttpMount({
+          registry,
+          tasks,
+          resources: NO_RESOURCES,
+          serverInfo: SERVER_INFO,
+          /** Supplies a fresh caller after admission of each HTTP request. */
+          middleware: (_request, { headers }) => ({ kind: "next", locals: { caller: headers.get("x-caller") ?? "" } }),
+        });
       }
       const capabilities = { ...TASK_CAPABILITIES, elicitation: {} };
-      const opened = open();
-      const created = await dispatchMcpRequest({
-        ...opened,
-        request: request("create", "tools/call", { name: "approval" }, capabilities),
-        base: base(),
-        serverInfo: SERVER_INFO,
-      });
-      assert.ok(created && "result" in created);
+      const malformedCapabilities = { extensions: { [MCP_TASKS_EXTENSION]: { unsupported: true } } };
+      const requiredCapabilities = { requiredCapabilities: TASK_CAPABILITIES };
+      /** Runs one SDK HTTP request with its own caller and capability declaration. */
+      async function send(
+        mount: ReturnType<typeof open>,
+        method: string,
+        params: Record<string, unknown> = { taskId },
+        caller = "user-1",
+        declared: Record<string, unknown> = capabilities,
+      ) {
+        const reply = await mount.handle(new Request("http://localhost/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Mcp-Method": method,
+            "Mcp-Name": method === "tools/call" ? "approval" : encodeMcpName(taskId),
+            "MCP-Protocol-Version": "2026-07-28",
+            "x-caller": caller,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0", id: "wire", method, params: {
+              ...params,
+              _meta: {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": declared,
+              },
+            },
+          }),
+        }), { signal: new AbortController().signal });
+        return reply.json();
+      }
+
+      const creating = open();
+      for (const declared of [{}, malformedCapabilities]) {
+        const incapable = await send(creating, "tools/call", { name: "approval" }, "user-1", declared);
+        assert.equal(incapable.error?.code, -32_021);
+        assert.deepEqual(incapable.error?.data, requiredCapabilities);
+      }
+      assert.equal(queued, 0);
+      const created = await send(creating, "tools/call", { name: "approval" });
+      assert.ok("result" in created, JSON.stringify(created));
       assert.equal(resultRecord(created).taskId, taskId);
       assert.equal(resultRecord(created).status, "input_required");
       assert.equal(Object.hasOwn(resultRecord(created), "inputRequests"), false);
-
-      /** Polls the fixture with the specified current capabilities. */
-      const poll = (runtime: ReturnType<typeof createMcpTaskRuntime>, caller = "user-1", declared = capabilities) =>
-        runtime.dispatch(request("poll", "tasks/get", { taskId }, declared), base(caller), SERVER_INFO);
-      assert.ok("result" in (await poll(opened.tasks)).response);
-      const { tasks } = open();
-      assert.ok("result" in (await poll(tasks)).response);
-      const missing = await tasks.dispatch(request("poll", "tasks/get", { taskId }), base(), SERVER_INFO);
-      assert.deepEqual("error" in missing.response && missing.response.error.data, {
+      assert.ok("result" in await send(creating, "tasks/get"));
+      const reopened = open();
+      assert.ok("result" in await send(reopened, "tasks/get"));
+      const missing = await send(reopened, "tasks/get", { taskId }, "user-1", TASK_CAPABILITIES);
+      assert.equal(missing.error?.code, -32_021);
+      assert.deepEqual(missing.error?.data, {
         requiredCapabilities: { elicitation: { form: {} } },
       });
       const inputResponses = { approval: { action: "accept", content: { approved: true } } };
@@ -246,28 +298,43 @@ describe("MCP Tasks provider", () => {
         ["tasks/update", { taskId, inputResponses }],
         ["tasks/cancel", { taskId }],
       ] as const) {
-        const denied = await tasks.dispatch(request("denied", method, params), base("other"), SERVER_INFO);
-        assert.equal("error" in denied.response && denied.response.error.code, -32_602);
+        const malformed = await send(reopened, method, params, "user-1", malformedCapabilities);
+        assert.equal(malformed.error?.code, -32_021);
+        assert.deepEqual(malformed.error?.data, requiredCapabilities);
+        const denied = await send(reopened, method, params, "other");
+        assert.equal(denied.error?.code, -32_602);
       }
-      const badUpdate = await tasks.dispatch(
-        request("bad", "tasks/update", { taskId, inputResponses: { approval: { action: "accept", content: { approved: "yes" } } } }),
-        base(),
-        SERVER_INFO,
-      );
-      assert.equal("error" in badUpdate.response && badUpdate.response.error.code, -32_603);
-      const pending = (await poll(tasks)).response;
+      const badUpdate = await send(reopened, "tasks/update", {
+        taskId, inputResponses: { approval: { action: "accept", content: { approved: "yes" } } },
+      });
+      assert.equal(badUpdate.error?.code, -32_603);
+
+      // Conformance 0.2.0 sends this malformed response while checking the update acknowledgment.
+      const malformedUnknown = await send(reopened, "tasks/update", {
+        taskId, inputResponses: { "unknown-key": { ignored: true } },
+      });
+      assert.equal(malformedUnknown.error?.code, -32_602);
+      const validUnknown = await send(reopened, "tasks/update", {
+        taskId, inputResponses: { "unknown-key": inputResponses.approval },
+      });
+      assert.equal(resultRecord(validUnknown).resultType, "complete");
+      const pending = await send(reopened, "tasks/get");
       assert.ok("result" in pending);
       assert.equal(resultRecord(pending).status, "input_required");
-      const update = await tasks.dispatch(request("update", "tasks/update", { taskId, inputResponses }), base(), SERVER_INFO);
-      assert.ok("result" in update.response);
-      const cancel = await tasks.dispatch(request("cancel", "tasks/cancel", { taskId }), base(), SERVER_INFO);
-      assert.ok("result" in cancel.response);
-      const completed = (await poll(tasks)).response;
+      assert.deepEqual(resultRecord(pending).inputRequests, { approval });
+      const update = await send(reopened, "tasks/update", { taskId, inputResponses });
+      assert.equal(resultRecord(update).resultType, "complete");
+      const stale = await send(reopened, "tasks/update", { taskId, inputResponses });
+      assert.equal(resultRecord(stale).resultType, "complete");
+      const cancel = await send(reopened, "tasks/cancel");
+      assert.equal(resultRecord(cancel).resultType, "complete");
+      const completed = await send(reopened, "tasks/get");
       assert.ok("result" in completed);
       assert.equal(resultRecord(completed).status, "completed");
       assert.deepEqual(resultRecord(completed).result, {
         resultType: "complete", content: [], structuredContent: { approved: true },
       });
+      assert.equal(queued, 1);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -335,20 +402,6 @@ describe("MCP Tasks provider", () => {
         requiredCapabilities: { extensions: { [MCP_TASKS_EXTENSION]: {} } },
       });
     }
-    assert.equal(fixture.calls.length, 0);
-
-    const malformed = await runtime.dispatch(
-      request(
-        "get-malformed",
-        "tasks/get",
-        { taskId: "job-7" },
-        { extensions: { [MCP_TASKS_EXTENSION]: { unsupported: true } } },
-      ),
-      base(),
-      SERVER_INFO,
-    );
-    assert.equal("error" in malformed.response, true);
-    if ("error" in malformed.response) assert.equal(malformed.response.error.code, -32_021);
     assert.equal(fixture.calls.length, 0);
   });
 
@@ -738,13 +791,206 @@ describe("MCP Tasks tool references", () => {
 });
 
 describe("MCP Tasks transports", () => {
-  test("HTTP validates the encoded public task ID and keeps optional push unavailable", async () => {
+  test("SDK polling keeps overlapping stdio follow-ups in their own invocation scopes", { timeout: 5_000 }, async () => {
+    let beginFirst: () => void = () => undefined;
+    const firstStarted = new Promise<void>((resolve) => { beginFirst = resolve; });
+    let finishFirst: () => void = () => undefined;
+    const firstFinished = new Promise<void>((resolve) => { finishFirst = resolve; });
+    const signals = new Map<string, AbortSignal>();
+    const hooks: string[] = [];
+    const tasks = createMcpTaskRuntime<{ caller: string }>({
+      provider: {
+        /** Checks the app's active invocation context while the first operation waits for cancellation. */
+        async get({ taskId, locals, signal, protocolVersion, clientCapabilities }) {
+          assert.equal(taskId, WORKING_TASK.taskId);
+          assert.equal(protocolVersion, "2026-07-28");
+          assert.equal(signal, signals.get(locals.caller));
+          assert.equal(clientCapabilities.elicitation !== undefined, locals.caller === "second");
+          assert.equal(Object.isFrozen(clientCapabilities.extensions), true);
+          if (locals.caller === "first") {
+            const aborted = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+            beginFirst();
+            await aborted;
+            finishFirst();
+          } else {
+            assert.equal(locals.caller, "second");
+            assert.equal(signal.aborted, false);
+          }
+          return WORKING_TASK;
+        },
+        /** No input is pending in this fixture. */
+        update: () => undefined,
+        /** The background job stays running throughout the request cancellation. */
+        cancel: () => assert.fail("request cancellation must not cancel the job"),
+      },
+      /** Allows the provider to see the caller established for this request. */
+      guard: ({ locals, source, env }) => {
+        assert.equal(source, "local");
+        assert.equal(env?.get("caller"), locals.caller);
+        return true;
+      },
+      /** Records the task method and request-local seed seen before the provider runs. */
+      decorateInvoke: (method, _params, base, invoke) => {
+        hooks.push(`${method}:${base.locals.caller}`);
+        return invoke();
+      },
+    });
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const responses = lines[Symbol.asyncIterator]();
+    const stdio = serveStdio(() => new McpServer(SERVER_INFO, {
+      extensions: [createMcpSdkTasksExtension(tasks, ({ mcpReq }) => {
+        const caller = String(mcpReq.id);
+        signals.set(caller, mcpReq.signal);
+        return { base: {
+          surface: "mcp",
+          source: "local",
+          locals: { caller },
+          signal: mcpReq.signal,
+          env: { get: () => caller },
+        } };
+      })],
+    }), { transport: new StdioServerTransport(stdin, stdout), legacy: "reject" });
+    /** Sends a complete JSON-RPC frame, with the current capabilities for identified requests. */
+    function send(
+      method: string,
+      params: Record<string, unknown>,
+      id?: string,
+      capabilities: Record<string, unknown> = TASK_CAPABILITIES,
+    ) {
+      stdin.write(`${JSON.stringify({
+        jsonrpc: "2.0",
+        ...(id === undefined ? {} : { id }),
+        method,
+        params: id === undefined ? params : {
+          ...params,
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": capabilities,
+          },
+        },
+      })}\n`);
+    }
+    try {
+      send("server/discover", {}, "discover");
+      const discovery = JSON.parse((await responses.next()).value);
+      assert.deepEqual(discovery.result.capabilities.extensions, TASK_CAPABILITIES.extensions);
+      send("tasks/get", { taskId: WORKING_TASK.taskId }, "first");
+      await firstStarted;
+      send("tasks/get", { taskId: WORKING_TASK.taskId }, "second", { ...TASK_CAPABILITIES, elicitation: {} });
+      const second = JSON.parse((await responses.next()).value);
+      assert.equal(second.id, "second");
+      assert.equal(second.result.status, "working");
+      send("notifications/cancelled", { requestId: "first" });
+      await firstFinished;
+      assert.deepEqual(hooks, ["tasks/get:first", "tasks/get:second"]);
+      assert.notEqual(signals.get("first"), signals.get("second"));
+    } finally {
+      await stdio.close();
+      lines.close();
+      stdout.destroy();
+    }
+  });
+
+  test("task listen releases earlier observers if a later task fails before acknowledgment", async () => {
+    const calls: string[] = [];
+    const runtime = createMcpTaskRuntime({
+      provider: {
+        get: () => WORKING_TASK,
+        update: () => assert.fail("Unexpected update"),
+        cancel: () => assert.fail("Unexpected job cancellation"),
+        watch: ({ taskId, signal }) => {
+          calls.push(`watch:${taskId}`);
+          signal.addEventListener("abort", () => calls.push(`abort:${taskId}`), { once: true });
+          return {
+            /** Records iterator cleanup and simulates a late provider cleanup error. */
+            [Symbol.asyncIterator]() {
+              return {
+                next: () => assert.fail("Task delivery started before acknowledgment"),
+                async return() {
+                  calls.push(`return:${taskId}`);
+                  throw new Error("provider cleanup error");
+                },
+              };
+            },
+          };
+        },
+      },
+    });
+    const listen = createMcpTaskListenExtension(runtime, ({ signal }) => ({ ...base(), signal }));
+    const selector = { taskIds: [WORKING_TASK.taskId, "wrong-id"] };
+    await assert.rejects(async () => listen.honor(selector, {}, {
+      request: {
+        jsonrpc: "2.0",
+        id: "listen",
+        method: "subscriptions/listen",
+        params: {
+          notifications: selector,
+          _meta: { [CLIENT_CAPABILITIES_META_KEY]: TASK_CAPABILITIES },
+        },
+      },
+      signal: new AbortController().signal,
+      onStart: () => assert.fail("A failed listen registered a producer"),
+    }), { code: ProtocolErrorCode.InternalError, message: "Task watch could not be opened" });
+    assert.deepEqual(calls, ["watch:job-7", "abort:job-7", "return:job-7"]);
+  });
+
+  test("task listen drops a snapshot for a different task and stops its observer", { timeout: 1_000 }, async () => {
+    let didRead = false;
+    let disposeObserver = (): void => {};
+    const disposed = new Promise<void>((resolve) => { disposeObserver = resolve; });
+    const runtime = createMcpTaskRuntime({
+      provider: {
+        get: () => WORKING_TASK,
+        update: () => assert.fail("Unexpected update"),
+        cancel: () => assert.fail("Unexpected job cancellation"),
+        watch: ({ signal }) => {
+          signal.addEventListener("abort", disposeObserver, { once: true });
+          return {
+            /** Yields a valid snapshot for a different task to exercise observer identity checks. */
+            async *[Symbol.asyncIterator]() {
+              didRead = true;
+              yield { ...WORKING_TASK, taskId: "private-job" };
+            },
+          };
+        },
+      },
+    });
+    const listen = createMcpTaskListenExtension(runtime, ({ signal }) => ({ ...base(), signal }));
+    const selector = { taskIds: [WORKING_TASK.taskId] };
+    let start: Parameters<ListenContext["onStart"]>[0] | undefined;
+    const honored = await listen.honor(selector, {}, {
+      request: {
+        jsonrpc: "2.0",
+        id: "listen",
+        method: "subscriptions/listen",
+        params: {
+          notifications: selector,
+          _meta: { [CLIENT_CAPABILITIES_META_KEY]: TASK_CAPABILITIES },
+        },
+      },
+      signal: new AbortController().signal,
+      onStart: (producer) => { start = producer; },
+    });
+    assert.deepEqual(honored, selector);
+    assert.equal(didRead, false);
+    assert.ok(start);
+    const events: unknown[] = [];
+    start((event) => events.push(event));
+    await disposed;
+    assert.equal(didRead, true);
+    assert.deepEqual(events, []);
+  });
+
+  test("HTTP validates the encoded public task ID and keeps push optional", async () => {
     const fixture = providerFixture();
     const mount = createMcpHttpMount({
-      registry: createMcpRegistry<{ caller: string }>([]),
+      registry: createMcpRegistry<McpProgressLocals & { caller: string }>([]),
+      resources: NO_RESOURCES,
       serverInfo: SERVER_INFO,
       allowedOrigins: ["https://browser.example"],
-      tasks: createMcpTaskRuntime({ routes: [{ prefix: "outer__child", provider: fixture.provider }] }),
+      tasks: createMcpTaskRuntime({ provider: fixture.provider }),
       middleware: () => ({ kind: "next", locals: { caller: "http-user" } }),
     });
     /** Makes a real Fetch request to the mount with configurable mirrored headers. */
@@ -753,7 +999,13 @@ describe("MCP Tasks transports", () => {
       capabilities: Record<string, unknown> = TASK_CAPABILITIES, version = "2026-07-28",
     ) => mount.handle(new Request("http://localhost/mcp", {
       method: "POST",
-      headers: { "Mcp-Method": method, "MCP-Protocol-Version": version, ...headers },
+      headers: {
+        Accept: "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "Mcp-Method": method,
+        "MCP-Protocol-Version": version,
+        ...headers,
+      },
       body: JSON.stringify({
         jsonrpc: "2.0", id: "wire", method, params: {
           ...params,
@@ -764,13 +1016,13 @@ describe("MCP Tasks transports", () => {
         },
       }),
     }), { signal: new AbortController().signal });
-    const taskId = "outer__child__ job-7 📄";
+    const taskId = "customer__ job-7 📄";
     const matched = await send("tasks/cancel", { taskId }, {
       "Mcp-Name": encodeMcpName(taskId), Origin: "https://browser.example",
     });
     assert.equal(matched.status, 200);
     assert.equal(matched.headers.get("cache-control"), "no-store");
-    assert.equal(fixture.calls[0]?.taskId, " job-7 📄");
+    assert.equal(fixture.calls[0]?.taskId, taskId);
     const mismatch = await send("tasks/cancel", { taskId }, { "Mcp-Name": "job-7" });
     assert.equal(mismatch.status, 400);
     assert.equal((await mismatch.json()).error.code, -32_020);
@@ -782,19 +1034,19 @@ describe("MCP Tasks transports", () => {
     const version = await send("tools/list", {}, {}, {}, "2025-11-25");
     assert.equal((await version.json()).error.code, -32_022);
     const selector = { notifications: { taskIds: [taskId] } };
-    const noCapability = await send("subscriptions/listen", selector, {}, {});
-    assert.equal(noCapability.status, 400);
-    assert.equal((await noCapability.json()).error.code, -32_021);
     const noPush = await send("subscriptions/listen", selector, {});
-    assert.equal(noPush.status, 404);
+    assert.equal(noPush.status, 200);
+    assert.doesNotMatch(await noPush.text(), /notifications\/tasks/);
+    assert.equal(fixture.calls.length, 1);
   });
 
   test("MCP HTTP rebuilds caller locals for task follow-ups", async () => {
     const fixture = providerFixture();
     const tasks = createMcpTaskRuntime({ provider: fixture.provider });
-    const registry = createMcpRegistry<Locals & { readonly caller: string }>([]);
+    const registry = createMcpRegistry<Locals & McpProgressLocals & { readonly caller: string }>([]);
     const mount = createMcpHttpMount({
       registry,
+      resources: NO_RESOURCES,
       serverInfo: SERVER_INFO,
       tasks,
       middleware: (_request, context) => ({
@@ -874,6 +1126,7 @@ describe("MCP Tasks transports", () => {
     const registry = createMcpRegistry<Locals & McpProgressLocals & { readonly caller: string }>([]);
     const mount = createMcpHttpMount({
       registry,
+      resources: NO_RESOURCES,
       serverInfo: SERVER_INFO,
       tasks: createMcpTaskRuntime({ provider }),
     });
@@ -909,14 +1162,17 @@ describe("MCP Tasks transports", () => {
     test("HTTP creates, polls, updates, and cancels a task over the wire", { timeout: 5_000 }, async () => {
       const fixture = providerFixture();
       const registry = createMcpRegistry([
-        tool<Locals & { caller: string }>()({
+        tool<Locals & McpProgressLocals & { caller: string }>()({
           name: "start_job",
           description: "Starts a test job.",
           inputSchema: z.strictObject({}),
           handler: ({ mcp }) => mcp.tasks.reference(WORKING_TASK),
         }),
       ]);
-      const options = { registry, tasks: createMcpTaskRuntime({ provider: fixture.provider }), serverInfo: SERVER_INFO };
+      const options = {
+        registry, resources: NO_RESOURCES,
+        tasks: createMcpTaskRuntime({ provider: fixture.provider }), serverInfo: SERVER_INFO,
+      };
       const mount = createMcpHttpMount({
         ...options,
         middleware: () => ({ kind: "next", locals: { caller: "http-user" } }),

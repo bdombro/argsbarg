@@ -1,6 +1,6 @@
-# Author a v9 app
+# Author a v10 app
 
-Declare each callable surface independently. CLI declarations, REST routes, JSON-RPC methods, and MCP tools may share schemas and domain functions, but one surface is never inferred from another.
+Declare each surface independently. CLI commands, REST routes, JSON-RPC methods, and MCP handlers can share schemas and domain functions. See the [MCP guide](mcp.md) for tools, prompts, and resources.
 
 ## CLI
 
@@ -70,7 +70,7 @@ const app = argsbarg({
 });
 ```
 
-`command.guard: { mode: "override", run }` replaces only `cli.guard`; `command.guard: "public"` removes only that default. Neither changes another transport's admission. REST, JSON-RPC, and MCP declarations use the same operation-guard shape with their own surface defaults.
+`command.guard: { mode: "override", run }` replaces the CLI default for that command. `command.guard: "public"` skips the CLI default for that command. REST routes, JSON-RPC methods, and MCP tools use the same operation-guard shape with their own surface defaults. MCP prompt retrieval and resource reads use `mcp.guard`.
 
 The one-call `command(spec)` form uses the app's module-augmented `Locals`. Use the extracted `command<Seed>()(spec)` form when a command needs narrower explicit seed additions.
 
@@ -87,10 +87,11 @@ myapp --help
 myapp serve                  # every configured HTTP mount
 myapp serve http             # REST mount only
 myapp serve http rpc         # selected HTTP mounts
-myapp serve mcp --stdio      # one selected MCP stdio process
+myapp serve mcp              # for an app that selects MCP over HTTP
+myapp serve mcp --stdio      # for an app that selects MCP over stdio
 ```
 
-Bare `serve` starts all configured REST, RPC, and MCP HTTP mounts on the shared listener. Names select only the corresponding mounts; `serve http`, for example, starts REST without RPC or MCP HTTP. MCP stdio opens no listener. A combined stdio launch is rejected before I/O.
+Bare `serve` starts every configured HTTP mount on the shared listener. Names select only the corresponding mounts. An app's MCP transport is stdio by default. If you are upgrading an HTTP app, set `mcp.transport: "http"` and keep launching it with `serve mcp`. A launch for the other transport fails before starting MCP. A stdio app can start its REST or RPC services separately. See [MCP launch](mcp.md#launch) for the HTTP client requirements.
 
 Use [`server.listeners`](http-server.md#listener-settings) for TCP, Unix sockets, or both.
 
@@ -104,7 +105,7 @@ printf '%s\n' '{"name":"Ada"}' | myapp rpc greet
 printf '%s\n' '{"name":"Ada"}' | myapp mcp call greet
 ```
 
-Add repeatable `--header name:value` with `--relay <url>` for one explicit remote call. Relay URLs are HTTP(S), never forwarded from ambient headers or environment, and never retried or fallen back to a local declaration.
+Use `--relay <url>` to make one remote call to an HTTP(S) destination. For REST, give the origin. For MCP, give the full endpoint, such as `https://example.com/mcp`. Add repeatable `--header name:value` flags to send caller-supplied headers.
 
 Add `--yaml` to `api`, `rpc`, or `mcp call` to read YAML from stdin and present structured results as YAML. JSON is the default. REST relays send and request YAML with this flag; JSON-RPC and MCP relay requests still use their normal protocol formats. Native REST response bodies pass through unchanged.
 

@@ -4,7 +4,7 @@ The version is read from `package.json` at runtime, so the same code runs from
 `src/` (`node src/index.ts`) and from the compiled `dist/` (`npx example-api`).
 */
 
-import { allow, AppError, argsbarg, type Locals, type McpTask, McpTaskNotFoundError, method, route, tool } from "argsbarg";
+import { allow, AppError, argsbarg, type Locals, type McpTask, McpTaskNotFoundError, method, prompt, route, tool } from "argsbarg";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { readFileSync } from "node:fs";
@@ -30,7 +30,7 @@ const version = (JSON.parse(packageFile("package.json")) as { version: string })
 /** JSON input shared by the REST, RPC and MCP echo declarations. */
 const EchoInput = z.strictObject({ message: z.string() });
 /** JSON input for single-workspace lookup declarations. */
-const WorkspaceIdInput = z.strictObject({ id: z.string() });
+const WorkspaceIdInput = z.strictObject({ id: z.string().describe("Saved workspace ID") });
 /** Generic workspace mutation result. */
 const WorkspaceOutput = z.strictObject({ id: z.string(), name: z.string() });
 /** Wrapped REST body for the non-object shape union. */
@@ -39,8 +39,8 @@ const ShapeBody = z.strictObject({ input: ShapeAreaInput });
 const db = AppDb.openDb();
 /** App-owned task snapshots keyed by task ID and caller. */
 const taskStore = new Map<string, { readonly owner: string; task: McpTask }>();
-/** Signals committed changes. The example holds no queue of past snapshots. */
-const taskChanges = new EventEmitter().setMaxListeners(0);
+/** Signals when a task's committed snapshot changes. */
+const taskChanges = new EventEmitter();
 
 /** Returns an app-owned task after enforcing caller ownership. */
 function requireTask(
@@ -213,6 +213,35 @@ export const app = argsbarg({
   },
   key: createIdentity.key,
   mcp: {
+    transport: "http",
+    prompts: [prompt<Locals>()({
+      name: "review_workspace",
+      description: "Start a review of a saved workspace.",
+      inputSchema: WorkspaceIdInput,
+      handler: ({ inputs }) => ({
+        messages: [{
+          role: "user",
+          content: {
+            type: "text",
+            text: `Read example-api://workspaces/${encodeURIComponent(inputs.id)}/guide and review that workspace.`,
+          },
+        }],
+      }),
+    })],
+    resources: [{
+      uri: "example-api://guide",
+      name: "API example guide",
+      mimeType: "text/plain",
+      read: async () => "Use echo to repeat a message or workspaces to list saved workspaces.",
+    }, {
+      uri: "example-api://workspaces/:id/guide",
+      name: "Workspace guide",
+      mimeType: "text/plain",
+      read: async ({ params }) => {
+        const workspace = requireWorkspace(db.workspaces.get(params.id), params.id);
+        return `Workspace ${workspace.name} (${workspace.id}). Review its name and intended use with the user.`;
+      },
+    }],
     guard: ({ env, locals, source }) =>
       allow({
         caller:
@@ -273,7 +302,7 @@ export const app = argsbarg({
               pollIntervalMs: 100,
             },
           });
-          const timer = setTimeout(() => {
+          setTimeout(() => {
             const record = taskStore.get(taskId);
             if (record === undefined || record.task.status !== "working") return;
             record.task = {
@@ -289,8 +318,7 @@ export const app = argsbarg({
               },
             };
             taskChanges.emit(taskId);
-          }, 25);
-          timer.unref();
+          }, 25).unref();
           const task = taskStore.get(taskId)?.task;
           if (task === undefined) throw new Error("Task disappeared before publication");
           return mcp.tasks.reference(task);
@@ -317,21 +345,19 @@ export const app = argsbarg({
           taskChanges.emit(taskId);
         }
       },
+      /** Verifies access before starting an observer that follows committed snapshots. */
       watch: ({ taskId, locals, signal }) => {
-        const caller = locals.caller ?? "anonymous";
-        const initial = requireTask(taskId, caller).task;
-        return (async function* () {
-          let previous = initial;
+        const record = requireTask(taskId, locals.caller ?? "anonymous");
+        /** Yields the current snapshot and waits for changes until the job settles or the client leaves. */
+        async function* observe(): AsyncGenerator<McpTask> {
           while (!signal.aborted) {
-            const current = requireTask(taskId, caller).task;
-            if (current !== previous) {
-              previous = current;
-              yield current;
-            }
-            if (current.status !== "working" && current.status !== "input_required") return;
-            await once(taskChanges, taskId, { signal });
+            const snapshot = record.task;
+            yield snapshot;
+            if (snapshot.status !== "working" && snapshot.status !== "input_required") return;
+            if (record.task === snapshot) await once(taskChanges, taskId, { signal });
           }
-        })();
+        }
+        return observe();
       },
     },
   },

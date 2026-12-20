@@ -740,14 +740,19 @@ export async function startHttpListener(options: {
     for (const endpoint of endpoints) endpoint.server.closeIdleConnections?.();
     if (endpoints.some((endpoint) => endpoint.closePromise === undefined)) return;
     completionStarted = true;
-    if (stopTimer !== undefined) clearTimeout(stopTimer);
+    // A response can finish while its connection still has an unread request body.
+    // Keep the force deadline until Node has closed all endpoints.
     void Promise.all(endpoints.map(closeEndpoint))
-      .then(() => Promise.all([...endpoints].reverse().map(cleanupUnixEndpoint)))
+      .then(() => {
+        if (stopTimer !== undefined) clearTimeout(stopTimer);
+        return Promise.all([...endpoints].reverse().map(cleanupUnixEndpoint));
+      })
       .then(() => {
         state = "closed";
         terminal.resolve();
       })
       .catch((error: unknown) => {
+        if (stopTimer !== undefined) clearTimeout(stopTimer);
         state = "failed";
         terminal.reject(error);
       });

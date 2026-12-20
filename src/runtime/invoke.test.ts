@@ -815,16 +815,18 @@ test("abort during an async guard prevents later guard and handler work", async 
 /** A cooperative handler abort becomes error and scheduled writes follow the closed outside path. */
 test("cooperative handler abort closes ALS and prevents late output capture", async () => {
   const controller = new AbortController();
-  let closedLate = false;
+  let releaseLate: () => void = () => {};
+  const late = new Promise<void>((resolve) => {
+    releaseLate = resolve;
+  });
+  let closedLate: Promise<boolean> | undefined;
   const resultPromise = invokeBound({
     base: { ...localSource(), signal: controller.signal },
     declaration: {
       guardPlan: noGuards,
       handler: async (ctx) => {
         console.log("handler waiting");
-        setTimeout(() => {
-          closedLate = invocationScopeState().storage.getStore()?.closed === true;
-        }, 0);
+        closedLate = late.then(() => invocationScopeState().storage.getStore()?.closed === true);
         await new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }));
         ctx.signal.throwIfAborted();
       },
@@ -835,10 +837,10 @@ test("cooperative handler abort closes ALS and prevents late output capture", as
   await new Promise<void>((resolve) => setImmediate(resolve));
   controller.abort();
   const result = await resultPromise;
-  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  releaseLate();
   assert.equal(result.kind, "error");
   assert.equal(result.stdout, "handler waiting\n");
-  assert.equal(closedLate, true);
+  assert.equal(await closedLate, true);
 });
 
 /** The compiler infers supplement locals and rejects missing or any-valued additions. */

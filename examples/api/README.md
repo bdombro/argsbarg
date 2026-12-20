@@ -1,8 +1,10 @@
 # example-api
 
-Argsbarg schema-first npm template (Zod schemas, typed commands, REST CRUD).
+Argsbarg npm template for a CLI, REST API, JSON-RPC methods, and an MCP server. It uses Zod schemas and an in-memory SQLite workspace database.
 
-## Installation
+## Run the CLI
+
+Use Node 22.18.0 or later. Once the package is published to npm, try it with `npx` or install it globally.
 
 ```bash
 npx example-api --help
@@ -10,66 +12,72 @@ npx example-api --help
 npm install -g example-api
 ```
 
-Requires Node 22.18.0 or later. Shell completions: `example-api completion zsh --help` (also bash and fish).
+From a source checkout with dependencies installed, use `just run --help`. For shell completions, see `example-api completion zsh --help`. Bash and fish are also supported.
 
 ## Commands
 
 - `example-api echo` — Echo text back to stdout or inspect flags.
 - `example-api render-json` — Process structured JSON payloads with schema validation.
-- `example-api shape-area` — Discriminated-union JSON input (MCP clients see it wrapped as `{ input }`).
+- `example-api shape-area` — Compute the area of a circle or rectangle from JSON. The MCP tool takes the shape under `input`.
 - `example-api status` — Show application version with a Zod output schema (`--json`).
 - `example-api workspaces` — Manage workspace resources (REST CRUD with in-memory SQLite).
 
 ### Built-in commands
 
 - `example-api completion` — Print shell tab-completion scripts (bash, zsh, fish).
-- `example-api serve http` — Start the shared HTTP listener.
-- `example-api serve mcp --stdio` — Start the MCP stdio server.
+- `example-api serve` — Serve REST, JSON-RPC, and MCP on one listener.
+- `example-api serve http` — Serve only the REST routes.
+- `example-api serve rpc` — Serve only the JSON-RPC methods.
+- `example-api serve mcp` — Serve MCP over HTTP at `/mcp`.
 - `example-api version` — Display version information.
 
-## Usage
+## Use REST and MCP together
 
 ```bash
 # Print a message
-example-api echo "Hello, world!"
+example-api echo --message "Hello, world!"
 
 # Inspect JSON status
 example-api status --json
 
-# Workspaces over HTTP (the in-memory database lives in the server process)
-example-api serve http &
-curl -s localhost:3000/api/workspaces
-
-# Start the MCP server for AI agents
-example-api serve mcp --stdio
+example-api serve
 ```
 
-## AI Agent & MCP Integration
+Create a workspace in another terminal and save the returned `id`.
 
-`example-api` includes an MCP server and an agent skill:
+```bash
+curl -fsS http://127.0.0.1:3000/api/workspaces \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Demo workspace"}'
+```
 
-The example enables completion, version, and independent REST, JSON-RPC, and MCP declarations.
+Connect a Streamable HTTP MCP client using protocol `2026-07-28` to
+`http://127.0.0.1:3000/mcp`. Call the `workspaces` tool with `{}` to see the
+workspace you just created. REST and MCP share the database in the running
+process. Restarting the process clears that data.
 
-- **MCP server**: add `{ "command": "npx", "args": ["-y", "example-api", "serve", "mcp", "--stdio"] }` to your client's MCP config.
-- **Agent skill**: See `skills/example-api/SKILL.md` for agent command group instructions.
-- **MCP Tasks demo**: run `example-api serve mcp` and call `taskProbe` from a
-  task-capable client over the retained HTTP adapter. The template owns
-  its in-memory task state and exposes guarded `get`, `update`, and `cancel` callbacks;
-  replace that store with the application's real queue or job service.
+- Read `example-api://guide` with `resources/read` for tool examples.
+- Get `review_workspace` with `prompts/get`, passing the saved `id` under `arguments`. The prompt points to the workspace's guide.
+- Find `example-api://workspaces/{id}/guide` with `resources/templates/list`. Pass the URI with the saved `id` in place of `{id}` to `resources/read` to read the current workspace.
+- See the [example agent skill](skills/example-api/SKILL.md) for CLI and MCP usage.
 
-CLI and local MCP calls may set `EXAMPLE_API_CALLER`; MCP HTTP requests may set
-`X-Example-Api-Caller`. The template's guards seed this non-security caller label
-only. Replace the demonstration policy with real credential verification before
-protecting an application.
+## Try task updates
 
-The template registers each CLI command, HTTP route, JSON-RPC method, and MCP
-tool directly. Other apps can share those declarations and configure their own
-guards and hooks.
+1. Use a client that declares the MCP Tasks capability and call `taskProbe` with `{ "label": "demo" }`. Save the returned `taskId`.
+2. Send `subscriptions/listen` with `{ "notifications": { "taskIds": ["<taskId>"] } }`, substituting your task ID. The stream acknowledges the accepted ID and sends committed snapshots as `notifications/tasks`. The demo job finishes quickly, so the first snapshot may already show `completed`.
+3. Use `tasks/get` with `{ "taskId": "<taskId>" }` to read the latest status and result, including after reconnecting.
 
+Closing the stream ends observation. Use `tasks/cancel` to ask the app to stop an
+active task. The [example's task store and watch callback](src/app.ts) show how the
+app saves each status before publishing it.
+
+If you set the optional `X-Example-Api-Caller` HTTP header, use the same value for
+follow-up requests. This header supplies a demo caller label. For app access
+control, verify credentials in your own middleware.
 
 ## Development
 
-Requires Node ≥ 22.18 and [just](https://just.systems):
+Development requires Node 22.18.0 or later and [just](https://just.systems).
 
 ```bash
 just setup             # npm install

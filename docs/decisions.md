@@ -12,11 +12,11 @@ Handlers receive one `InvocationContext`. Local calls expose only environment by
 
 ## CLI and MCP policy
 
-`cli.guard` and `mcp.guard` are surface defaults. A declaration's guard supplements the default; `{ mode: "override", run }` replaces only that default, and `"public"` removes only that default. Generated mirror commands invoke target declarations and do not receive synthetic CLI policy. Relay calls run policy only at the destination.
+`cli.guard` and `mcp.guard` are surface defaults. A CLI command or MCP tool can supplement its default with a declaration guard, replace it with `{ mode: "override", run }`, or skip it with `"public"`. Local mirror commands use the target declaration's policy. Relay calls run policy at the destination.
 
-REST and MCP over HTTP share a configurable Origin check before app admission. `mcp.http.middleware` is the `/mcp` app admission and caller-seed hook. It receives the routing headers and a header-only source before body decode and returns an explicit `{ kind: "respond", response }` or `{ kind: "next", locals }`. HTTP middleware locals flow into MCP surface and tool guards. Stdio and local MCP calls have fresh framework seeds and must derive callers from the exclusive local environment source. Authentication remains app-owned; there is no OAuth implementation or environment/header fallback.
+REST and MCP over HTTP share a configurable Origin check before app admission. The `mcp.http.middleware` hook receives the request, routing method and name, and a header lookup before the SDK decodes the body. Return `{ kind: "respond", response }` to stop dispatch or `{ kind: "next", locals }` to pass verified caller state to MCP invocations. Stdio and local MCP calls start with fresh framework locals and expose the local environment source. Apps own authentication.
 
-MCP guards finish before progress SSE starts. Denials carrying HTTP/challenge metadata become native HTTP denials; other denials remain MCP tool errors. Discovery/catalog reads do not invoke guards, although configured HTTP middleware still governs the mount.
+Discovery and listing expose startup metadata. HTTP middleware admits those requests. Tool calls, prompt retrieval, resource reads, and Tasks follow-ups apply invocation guards. For HTTP invocations, Argsbarg releases progress only once the guards allow the handler to start. When the SDK returns a non-streaming response, a denial with HTTP or challenge metadata becomes a native HTTP denial. Otherwise the operation uses its MCP error response.
 
 ## Native outcomes
 
@@ -28,15 +28,11 @@ Discovery and dispatch share immutable startup catalogs. REST uses `/api`, JSON-
 
 ## Selected service transport
 
-One shared listener owns HTTP mounts across the configured TCP and Unix socket endpoints. `serve mcp --stdio` uses MCP stdio and opens no listener. Combined MCP transport launches fail before bind.
+One shared listener owns HTTP mounts across the configured TCP and Unix socket endpoints. An app selects HTTP or stdio for MCP. `serve mcp --stdio` uses MCP stdio and opens no listener. A mismatched launch fails before starting MCP.
 
-## SDK stdio and standalone declarations
+## MCP SDK and standalone declarations
 
-The v10 plugin MVP uses the official SDK for MCP `2026-07-28` stdio negotiation,
-discovery and framing. Argsbarg retains its declarative tool APIs and invocation
-context. Apps register guide text explicitly. Native reads and the tool fallback
-use the same catalog and guard. The prior HTTP adapter and one-shot relay provide
-continuity while SDK Streamable HTTP and Tasks are developed separately.
+The bundled [patched TypeScript SDK 2.6.0](../vendor/mcp-sdk/README.md) handles MCP `2026-07-28` discovery, messaging, and Tasks over stdio or Streamable HTTP. Argsbarg supplies declarations and invocation policy. Apps declare prompts with `prompt()` and resource text with async readers. Native resource reads and the `mcp_resource_read` tool both use the same catalog and MCP guard. Apps that enable Tasks own their provider and job state. The CLI relay sends one remote tool call.
 
 v9 introduced build-time keyed child composition. v10 retires it across all
 surfaces and rejects the old configuration at construction. Ordinary CLI groups

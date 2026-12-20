@@ -153,6 +153,9 @@ export function runMcpBundle(
   program: AppSpec,
 ): void {
   const mcp = program.mcp;
+  if (mcp?.transport === "http") {
+    throw new Error('mcp bundle packages stdio servers. This app sets mcp.transport: "http".');
+  }
   if (!mcp?.mcpd && !mcp?.claudePlugin && !mcp?.cursorPlugin) {
     throw new Error(
       "mcp bundle: enable mcp.mcpd, mcp.claudePlugin, and/or mcp.cursorPlugin on the app root.",

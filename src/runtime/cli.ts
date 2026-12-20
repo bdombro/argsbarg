@@ -45,6 +45,7 @@ import { createJsonRpcMirror, type JsonRpcMirrorEntries, type JsonRpcMirrorInput
 import { LogEmitter } from "../log/emitter.ts";
 import { createMcpHttpMount } from "../mcp/http.ts";
 import { createMcpCliCalls, type McpCliCallInput, type McpCliCalls } from "../mcp/mirror.ts";
+import { createMcpPrompts, type McpPrompts } from "../mcp/prompts.ts";
 import { createMcpRegistry, type McpRegistry } from "../mcp/registry.ts";
 import { createMcpResources, type McpResources } from "../mcp/resources.ts";
 import { serveMcpStdio } from "../mcp/stdio.ts";
@@ -189,8 +190,10 @@ export class App {
   private readonly rpcMirror?: JsonRpcMirrorEntries<Locals>;
   /** Retained MCP 2026 registry used by stdio, HTTP, and generated calls. */
   private readonly mcpRegistry?: McpRegistry<Locals>;
-  /** Immutable text guide snapshot shared by both MCP read operations. */
-  private readonly mcpResources?: McpResources;
+  /** Resource readers shared by both MCP read operations. */
+  private readonly mcpResources?: McpResources<Locals>;
+  /** Prompt declarations and handlers shared by the SDK adapters. */
+  private readonly mcpPrompts?: McpPrompts<Locals>;
   /** Optional app-owned MCP Tasks provider runtime. */
   private readonly mcpTasks?: McpTaskRuntime;
   /** Exactly one local/relay MCP call registration pair. */
@@ -243,6 +246,13 @@ export class App {
     if (this.runtimeProgram.mcp !== undefined) {
       const mcp = this.runtimeProgram.mcp;
       this.mcpResources = createMcpResources(mcp.resources ?? []);
+      if (mcp.prompts !== undefined) {
+        this.mcpPrompts = createMcpPrompts(mcp.prompts, {
+          guard: mcp.guard,
+          decorateInvoke: (name, invoke, rawInputs, base) =>
+            this.invokeMcpWithHooks(invoke, name, rawInputs, base),
+        });
+      }
       this.mcpRegistry = createMcpRegistry<Locals>(mcp.tools, {
         guard: mcp.guard,
         resources: this.mcpResources,
@@ -895,26 +905,44 @@ export class App {
   async serveMcp(overrides: ServeOverrides = {}): Promise<void> {
     void overrides;
     if (this.mcpRegistry === undefined || this.mcpResources === undefined) throw new TypeError("MCP is not configured");
-    await serveMcpStdio({
-      registry: this.mcpRegistry,
-      resources: this.mcpResources,
-      serverInfo: { name: this.spec.key, version: this.spec.version },
-      ...(this.spec.mcp?.instructions === undefined ? {} : { instructions: this.spec.mcp.instructions }),
-      createSeedLocals: () => ({ requestId: randomUUID() }) as Locals,
-    });
-    await flushStdio();
+    if (this.runtimeProgram.mcp?.transport === "http") {
+      throw new TypeError('This app serves MCP over HTTP. Use "serve mcp".');
+    }
+    const shutdown = new AbortController();
+    /** Lets the stdio server send its closing messages before the process exits. */
+    const stop = (): void => shutdown.abort();
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+    try {
+      await serveMcpStdio({
+        registry: this.mcpRegistry,
+        resources: this.mcpResources,
+        ...(this.mcpPrompts === undefined ? {} : { prompts: this.mcpPrompts }),
+        serverInfo: { name: this.spec.key, version: this.spec.version },
+        ...(this.spec.mcp?.instructions === undefined ? {} : { instructions: this.spec.mcp.instructions }),
+        ...(this.mcpTasks === undefined ? {} : { tasks: this.mcpTasks }),
+        createSeedLocals: () => ({ requestId: randomUUID() }) as Locals,
+        createListenLocals: () => ({ requestId: randomUUID() }) as Locals,
+        shutdown: shutdown.signal,
+      });
+      await flushStdio();
+    } finally {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+    }
   }
 
   async serveHttp(overrides: ServeOverrides = {}, selected?: readonly string[]): Promise<void> {
+    const services = this.selectedHttpServices(selected);
+    if (services.length === 0) throw new TypeError("No HTTP service is configured");
     const resolved = resolveHttpServeConfig(this.spec, overrides);
     const logs = new LogEmitter({ spec: this.spec, resolved: resolved.log });
     const subscriptionShutdown = new AbortController();
     const mounts = this.createNativeHttpMounts(
-      selected,
+      services,
       resolved.log.errors ? (message) => logs.emit({ level: "warn", action: "http.origin_rejected", message }) : undefined,
       subscriptionShutdown.signal,
     );
-    if (mounts.length === 0) throw new TypeError("No HTTP service is configured");
     const handle = await startHttpListener({ mounts, targets: resolved.targets });
     let stopping: Promise<void> | undefined;
     const stop = (): void => {
@@ -981,11 +1009,14 @@ export class App {
     }
     if (
       this.mcpRegistry !== undefined &&
+      this.mcpResources !== undefined &&
       services.includes("mcp")
     ) {
       mounts.push(
         createMcpHttpMount({
           registry: this.mcpRegistry,
+          resources: this.mcpResources,
+          ...(this.mcpPrompts === undefined ? {} : { prompts: this.mcpPrompts }),
           allowedOrigins: this.spec.mcp?.http?.allowedOrigins,
           onOriginRejected,
           ...(this.mcpTasks === undefined ? {} : { tasks: this.mcpTasks }),
@@ -1008,24 +1039,27 @@ export class App {
     const configured = [
       ...(this.httpCatalog === undefined ? [] : (["http"] as const)),
       ...(this.rpcCatalog === undefined ? [] : (["rpc"] as const)),
-      ...(this.mcpRegistry === undefined ? [] : (["mcp"] as const)),
+      ...(this.runtimeProgram.mcp?.transport === "http" ? (["mcp"] as const) : []),
     ] as HttpServiceName[];
     if (selected === undefined || selected.length === 0) return configured;
     const requested = [...new Set(selected)] as HttpServiceName[];
+    if (requested.includes("mcp") && this.mcpRegistry !== undefined && !configured.includes("mcp")) {
+      throw new TypeError('This app serves MCP over stdio. Use "serve mcp --stdio".');
+    }
     const missing = requested.filter((service) => !configured.includes(service));
     if (missing.length > 0) throw new TypeError(`HTTP service is not configured: ${missing.join(", ")}`);
     return requested;
   }
 
   /** Runs MCP hooks around the adapter's one registry invocation while retaining captured output. */
-  private async invokeMcpWithHooks(
+  private async invokeMcpWithHooks<Result>(
     /** Original registry invocation closure. */
     invoke: (
       rawInputs: unknown,
       base: import("../core/invocation.ts").InvocationBase<Locals>,
       tasks?: import("../mcp/tasks.ts").McpTaskAccess,
-    ) => Promise<InvocationOutcome<unknown>>,
-    /** Exact selected MCP tool name. */
+    ) => Promise<InvocationOutcome<Result>>,
+    /** Name of the selected MCP tool or prompt. */
     name: string,
     /** Raw inputs for the one D2 parse. */
     rawInputs: unknown,
@@ -1033,7 +1067,7 @@ export class App {
     base: import("../core/invocation.ts").InvocationBase<Locals>,
     /** Capability-aware Tasks access supplied by the dispatcher. */
     tasks?: import("../mcp/tasks.ts").McpTaskAccess,
-  ): Promise<InvocationOutcome<unknown>> {
+  ): Promise<InvocationOutcome<Result>> {
     const { hooks, errorReporter: reporter } = this.spec;
     if (hooks === undefined && reporter === undefined) return invoke(rawInputs, base, tasks);
     const scope: InvocationScope = {
@@ -1115,11 +1149,7 @@ export class App {
     if (modes.some((surface) => surface !== "http" && surface !== "rpc" && surface !== "mcp")) {
       throw new TypeError("serve accepts optional http, rpc or mcp service names");
     }
-    this.selectedHttpServices(modes);
     const overrides = parseServeArgs(argv);
-    if (this.createNativeHttpMounts(modes).length === 0) {
-      throw new TypeError("No HTTP service is configured");
-    }
     await this.serveHttp(overrides, modes);
   }
 

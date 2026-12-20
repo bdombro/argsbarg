@@ -21,7 +21,7 @@ const meta = {
 };
 
 /** Fixture guide with a URI that must never be treated as a path. */
-const guide = { name: "Guide", uri: "example://guide", text: "Read this guide.", mimeType: "text/plain" };
+const guide = { name: "Guide", uri: "example://guide", read: async () => "Read this guide.", mimeType: "text/plain" };
 
 /** Adapter locals with a distinct ID generated afresh for each request. */
 type Seed = { /** Distinguishes overlapping requests. */ request: string | number };
@@ -31,7 +31,7 @@ function openWire(
   /** Fixture tool declarations. */
   tools: readonly McpToolRegistration<Seed & McpProgressLocals>[],
   /** Fixture resource declarations, omitted for a tools-only app. */
-  guides: readonly McpResource[] = [],
+  guides: readonly McpResource<Seed>[] = [],
   /** Custom registry guard used to prove consistent authorization. */
   guard?: Parameters<typeof createMcpRegistry<Seed & McpProgressLocals>>[1],
 ) {
@@ -86,12 +86,15 @@ test("SDK discovery, rich results, and resource reads share Argsbarg declaration
       description: "Paint a sample.",
       annotations: { readOnlyHint: true },
       inputSchema: z.strictObject({ color: z.string() }),
-      outputSchema: z.strictObject({ color: z.string() }),
+      outputSchema: z.object({ color: z.string(), style: z.string().default("flat") }),
       resultMode: "mcp",
       handler: ({ inputs }) => {
         invocations++;
         console.log("captured tool output");
-        return { content: [{ type: "image", data: "YQ==", mimeType: "image/png" }], structuredContent: inputs };
+        return {
+          content: [{ type: "image", data: "YQ==", mimeType: "image/png" }],
+          structuredContent: { ...inputs, internal: "discard" },
+        };
       },
     }),
   ], [guide]);
@@ -111,7 +114,7 @@ test("SDK discovery, rich results, and resource reads share Argsbarg declaration
 
     peer.write(3, "tools/call", { name: "paint", arguments: { color: "red" } });
     const rich = (await peer.next()).result;
-    assert.deepEqual(rich.structuredContent, { color: "red" });
+    assert.deepEqual(rich.structuredContent, { color: "red", style: "flat" });
     assert.equal(rich.content[0].type, "image");
 
     peer.write(4, "tools/call", { name: "paint", arguments: { color: false } });
@@ -127,6 +130,81 @@ test("SDK discovery, rich results, and resource reads share Argsbarg declaration
 
     peer.write(8, "resources/read", { uri: "file:///tmp/not-an-argsbarg-resource" });
     assert.equal((await peer.next()).error.code, -32602);
+  } finally {
+    await peer.close();
+  }
+});
+
+test("native registration validates wrapped values with raw hooks and scoped transforms", { timeout: 5000 }, async () => {
+  const stages: unknown[] = [];
+  const peer = openWire([
+    tool<Seed & McpProgressLocals>()({
+      name: "constructor",
+      description: "Convert a string to its length.",
+      inputSchema: z.string().transform((value) => {
+        console.log("captured schema output");
+        stages.push(["transform", value]);
+        return `${value}!`;
+      }),
+      outputSchema: z.number().refine((value) => {
+        if (value === 13) throw new Error("private output refinement details");
+        return true;
+      }),
+      guard: ({ inputs }) => {
+        stages.push(["guard", inputs]);
+        return true;
+      },
+      handler: ({ inputs }) => {
+        stages.push(["handler", inputs]);
+        if (inputs === "bad!") return Number.NaN;
+        if (inputs === "explode!") return 13;
+        return inputs.length;
+      },
+    }),
+    tool<Seed & McpProgressLocals>()({
+      name: "defaults",
+      description: "Fill in a default message.",
+      inputSchema: z.object({}),
+      outputSchema: z.object({ message: z.string().default("hello") }),
+      handler: () => ({ internal: "discard" }) as unknown as { message: string },
+    }),
+  ], [], {
+    decorateInvoke: async (name, invoke, rawInputs, base, tasks) => {
+      if (name !== "constructor") return invoke(rawInputs, base, tasks);
+      stages.push(["hook", rawInputs]);
+      const outcome = await invoke(rawInputs, base, tasks);
+      assert.equal(outcome.stdout, "captured schema output\n");
+      stages.push(["outcome", outcome.kind]);
+      return outcome;
+    },
+  });
+  try {
+    peer.write(1, "tools/list");
+    const listing = (await peer.next()).result.tools;
+    assert.equal(listing[0].name, "constructor");
+    assert.equal(listing[0].inputSchema.properties.input.type, "string");
+    assert.equal(listing[0].outputSchema.properties.result.type, "number");
+
+    peer.write(2, "tools/call", { name: "constructor", arguments: { input: "ok" } });
+    assert.deepEqual((await peer.next()).result.structuredContent, { result: 3 });
+    assert.deepEqual(stages, [["hook", "ok"], ["transform", "ok"], ["guard", "ok!"], ["handler", "ok!"], ["outcome", "ok"]]);
+
+    peer.write(3, "tools/call", { name: "constructor", arguments: { input: "bad" } });
+    assert.deepEqual((await peer.next()).result.structuredContent.error, {
+      code: "INVALID_OUTPUT",
+      message: "Invalid tool structured content",
+    });
+    assert.deepEqual(stages.slice(5), [["hook", "bad"], ["transform", "bad"], ["guard", "bad!"], ["handler", "bad!"], ["outcome", "error"]]);
+
+    peer.write(4, "tools/call", { name: "constructor", arguments: { input: "explode" } });
+    const failed = (await peer.next()).result;
+    assert.equal(failed.structuredContent.error.code, "INVALID_OUTPUT");
+    assert.doesNotMatch(JSON.stringify(failed), /private output refinement details/);
+
+    peer.write(5, "tools/call", { name: "defaults", arguments: {} });
+    const normalized = (await peer.next()).result;
+    assert.deepEqual(normalized.structuredContent, { message: "hello" });
+    assert.deepEqual(normalized.content, [{ type: "text", text: '{"message":"hello"}' }]);
   } finally {
     await peer.close();
   }
@@ -159,6 +237,51 @@ test("registered guide reads use the same surface guard and reject duplicate URI
     peer.write(3, "tools/call", { name: "mcp_resource_read", arguments: { uri: guide.uri } });
     assert.equal((await peer.next()).result.structuredContent.error.code, "DENIED");
     assert.equal(guardCalls, 2);
+  } finally {
+    await peer.close();
+  }
+});
+
+test("resource templates read live text and fixed resource addresses take precedence", { timeout: 5000 }, async () => {
+  const fixedUri = "project://workspace/overview/guide";
+  const docsUri = "project://workspace/docs/guide";
+  const calls: unknown[] = [];
+  let docsText = "First draft";
+  const peer = openWire([], [
+    { uri: fixedUri, name: "Overview", read: async () => "Fixed overview" },
+    {
+      uri: "project://workspace/:projectId/guide",
+      name: "Project guide",
+      mimeType: "text/markdown",
+      /** Captures the matched ID with its fresh request locals and returns the current text. */
+      async read({ uri, params, locals }) {
+        await Promise.resolve();
+        calls.push([uri, params.projectId, locals.request]);
+        return docsText;
+      },
+    },
+  ]);
+  try {
+    peer.write(1, "resources/list");
+    assert.deepEqual((await peer.next()).result.resources, [{ uri: fixedUri, name: "Overview" }]);
+    peer.write(2, "resources/templates/list");
+    assert.deepEqual((await peer.next()).result.resourceTemplates, [{
+      uriTemplate: "project://workspace/{projectId}/guide", name: "Project guide", mimeType: "text/markdown",
+    }]);
+    peer.write(3, "resources/read", { uri: docsUri });
+    assert.deepEqual((await peer.next()).result.contents, [
+      { uri: docsUri, text: "First draft", mimeType: "text/markdown" },
+    ]);
+    docsText = "Updated draft";
+    peer.write(4, "tools/call", { name: "mcp_resource_read", arguments: { uri: docsUri } });
+    assert.deepEqual((await peer.next()).result.structuredContent, {
+      uri: docsUri, text: "Updated draft", mimeType: "text/markdown",
+    });
+    peer.write(5, "resources/read", { uri: fixedUri });
+    assert.deepEqual((await peer.next()).result.contents, [{ uri: fixedUri, text: "Fixed overview" }]);
+    peer.write(6, "resources/read", { uri: "project://workspace/docs/notes" });
+    assert.equal((await peer.next()).error.code, -32602);
+    assert.deepEqual(calls, [[docsUri, "docs", 3], [docsUri, "docs", 4]]);
   } finally {
     await peer.close();
   }

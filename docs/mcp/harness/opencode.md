@@ -1,14 +1,16 @@
 # OpenCode
 
+In OpenCode V2, add the app under `mcp.servers` in `opencode.json`. See the [OpenCode MCP configuration reference](https://opencode.ai/docs/mcp-servers).
+
 ```json
 {
   "mcp": {
-    "myapp": {
-      "type": "local",
-      "command": ["myapp", "serve", "mcp", "--stdio"]
+    "servers": {
+      "myapp": {
+        "type": "local",
+        "command": ["myapp", "serve", "mcp", "--stdio"]
+      }
     }
   }
 }
 ```
-
-Verify actual OpenCode protocol and capability support separately from the local v9 fixtures.

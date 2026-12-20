@@ -1,41 +1,75 @@
-# Developing argsbarg
+# Developing Argsbarg
 
 ## Prerequisites
 
 - Node 22.18.0 or later
 - npm
 - just
-- zsh; the repository and template `justfile` recipes use `zsh -eu -o pipefail`
+- zsh for the repository and template `justfile` recipes
 - Bun only for the Homebrew template
 
 ## Checks
 
 ```bash
-just test
-just example-full-check
-just examples-test
+npm ci
+just lint
 just build
+just example-full-check
 npm pack --dry-run --json
-git diff --check
+```
+
+For the full suite, install the example dependencies from the current checkout
+first. This step uses Bun for the Homebrew example.
+
+```bash
+just examples-install
+just test
+just examples-test
 ```
 
 `just build` replaces `dist/`. The release recipe is the only version-bump path; do not edit package versions manually.
 
 ### Packed MCP plugin smoke
 
-Run `just mcp-plugin-smoke` to build Argsbarg, pack it, install it in a fresh copy
-of the agent-plugin example, and launch the bundle with the published manifest
-arguments from an unrelated directory. The pinned SDK client verifies modern
-discovery, an ordinary tool call, and a resource read through both APIs.
+Run `just mcp-plugin-smoke` to test what ships on npm. It builds and packs
+Argsbarg, installs the tarball in a fresh copy of the agent-plugin example, and
+starts the bundle from another directory using the shipped manifest arguments.
+The SDK client checks discovery, a tool call, and reads through both
+`resources/read` and `mcp_resource_read`. The same install serves a separate
+HTTP app. It also checks Tasks subscriptions on both transports using the
+included client tarball, covering subscription errors, all five task states,
+watcher cleanup, and orderly shutdown.
 
 Set `ARGSBARG_SMOKE_NODE` to an absolute path to the Node 22.18.0 executable to
-verify the minimum supported runtime. Set `ARGSBARG_P1_BUNDLE_OUT` to an absolute
-path ending in `example-agent-plugin.mjs` to save the bundle generated from the
-packed install.
+verify the minimum supported runtime. To save the generated plugin bundle, set
+`ARGSBARG_P1_BUNDLE_OUT` to an absolute path ending in `example-agent-plugin.mjs`.
 
-The v9 `mcp-tasks-smoke` scripts remain as compatibility and migration evidence.
-Run the old stdio smoke on a v9 checkout. SDK-backed Tasks verification follows
-basic SDK Streamable HTTP.
+Run `just mcp-tasks-smoke` to start a saved job over SDK stdio and read its result
+after a server restart. The test runner advances the job while the server is down.
+This command also runs the HTTP and stdio push checks against the local build.
+The [vendored SDK record](../vendor/mcp-sdk/README.md) lists the patch, the optional
+client install and how to rebuild both artifacts.
+
+### Tasks conformance harness
+
+The official HTTP harness at `@modelcontextprotocol/conformance@0.2.0` passed 41
+of 42 checks across eight Tasks scenarios. The local suite above verifies
+subscription delivery and cleanup separately.
+
+Expect one failure when rerunning the unmodified harness at that version. In
+`tasks-dispatch-and-envelope`, the
+`tasks-result-type-complete-on-non-task-responses` check sends
+`inputResponses: { "unknown-key": { ignored: true } }` and expects a successful
+`tasks/update` acknowledgment. The value falls outside the published
+`InputResponse` schema, so Argsbarg returns JSON-RPC `-32602`.
+[Pinned harness fixture](https://github.com/modelcontextprotocol/conformance/blob/42652fa94e5797dab97380c765564ecb2d4ccbbe/src/scenarios/server/tasks/dispatch.ts#L394-L399) · [Published response schema](https://github.com/modelcontextprotocol/ext-tasks/blob/main/schema/2026-07-28/spec.types.ts#L545-L576)
+
+The same harness check passed with a schema-valid elicitation response under the
+unknown key. The [provider regression](../src/mcp/tasks.test.ts) checks that the
+malformed response fails, the valid unknown key receives a completion
+acknowledgment, and the original approval request stays pending. The exception
+applies only to that version, check ID and malformed payload. Recheck it when
+the harness version changes.
 
 ## Structure
 
@@ -48,7 +82,7 @@ basic SDK Streamable HTTP.
 - `src/runtime/` — `argsbarg()` factory, guarded invocation, startup
 - `src/cli-tool/` — the package scaffold command
 
-The package has one public entry point: `src/index.ts`. Cross-module `src/` imports are relative `.ts` paths. Every changed `src/` or `scripts/` file and symbol follows the repository JSDoc/file-header rules.
+The library's public entry point is `src/index.ts`. Use relative `.ts` paths for imports across modules in `src/`. Follow the repository's JSDoc and file header conventions when editing `src/` or `scripts/`. [Repository instructions](../AGENTS.md)
 
 ## Templates
 
@@ -62,7 +96,10 @@ Refresh installed template copies with `just examples-install` when validating d
 
 ## Packaging
 
-`package.json.files` includes `dist`, docs, examples, README, license, and changelog. The npm package has one library export and one `argsbarg` scaffold executable. Plugin and bundle configs launch the consumer's own executable with `serve mcp --stdio`.
+The npm package includes the compiled code, docs, examples, authoring skills, and
+vendored SDK. It exposes one library entry point and the `argsbarg` scaffold
+executable. Plugin and bundle configs launch the app's own executable with
+`serve mcp --stdio`.
 
 ## Release
 

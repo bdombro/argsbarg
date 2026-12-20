@@ -83,6 +83,13 @@ export function cliValidateProgram(program: AppSpec): void {
   if (program.mcp?.instructions !== undefined && program.mcp.instructions.trim().length === 0) {
     throw new SchemaValidationError("mcp.instructions must not be empty; omit it instead");
   }
+  const mcpTransport = program.mcp?.transport;
+  if (mcpTransport !== undefined && mcpTransport !== "stdio" && mcpTransport !== "http") {
+    throw new SchemaValidationError('mcp.transport must be "stdio" or "http"');
+  }
+  if (program.mcp?.http !== undefined && mcpTransport !== "http") {
+    throw new SchemaValidationError('mcp.http requires mcp.transport: "http"');
+  }
 
   const caps = resolveCapabilities(program);
   const reserved = reservedCommandNames(caps);

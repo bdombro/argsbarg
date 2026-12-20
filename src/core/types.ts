@@ -8,6 +8,7 @@ import type { z } from "zod";
 import type { HttpRouteRegistration } from "../http/routes.ts";
 import type { JsonRpcMethodMetadata } from "../json-rpc/declaration.ts";
 import type { McpHttpConfig } from "../mcp/http.ts";
+import type { McpPromptRegistration } from "../mcp/prompts.ts";
 import type { McpToolRegistration } from "../mcp/registry.ts";
 import type { McpResource } from "../mcp/resources.ts";
 import type { App } from "../runtime/cli.ts";
@@ -484,18 +485,22 @@ export interface JsonRpcAppConfig {
 
 /** Independent native MCP registration exposed by the app factory. */
 export interface McpAppConfig<Seed extends object = Locals> {
+  /** MCP transport this app serves. Omit for stdio or select HTTP explicitly. */
+  readonly transport?: "stdio" | "http";
   /** Heterogeneous immutable tool registrations supplied to one registry. */
   readonly tools: readonly McpToolRegistration<Seed>[];
-  /** Optional MCP surface guard compiled before every tool operation guard. */
+  /** Named workflows that clients can discover and ask the app to render. */
+  readonly prompts?: readonly McpPromptRegistration<Seed>[];
+  /** Optional MCP surface guard for tool calls, prompt requests, and resource reads. */
   readonly guard?: Guard<unknown, Seed, object>;
   /** Optional app-owned provider for MCP Tasks follow-up operations. */
   readonly tasks?: import("../mcp/tasks.ts").McpTaskProvider<Seed>;
-  /** Package-internal HTTP transport boundary with one public middleware callback. */
+  /** Optional access policy for an app that selects the HTTP transport. */
   readonly http?: McpHttpConfig<Seed>;
   /** Optional instructions returned by MCP discovery. */
   readonly instructions?: string;
-  /** App-owned text guides published at explicitly registered MCP resource URIs. */
-  readonly resources?: readonly McpResource[];
+  /** Async text readers for fixed resource addresses and addresses with path parameters. */
+  readonly resources?: readonly McpResource<Seed>[];
   /** Optional bundle and plugin packaging metadata. */
   readonly bundle?: McpBundleConfig;
   /** Package a Claude Desktop `.mcpb` bundle. */

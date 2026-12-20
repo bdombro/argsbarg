@@ -26,6 +26,9 @@ describe("mcpPlugin schemas", () => {
       stdin: JSON.stringify({ uri: guide.uri }),
     });
     assert.equal(reply.exitCode, 0, reply.stderr);
-    assert.equal(JSON.parse(reply.stdout).structuredContent.text, guide.text);
+    assert.equal(
+      JSON.parse(reply.stdout).structuredContent.text,
+      "Use echo to repeat one message. Use workspaces to list the saved workspaces.",
+    );
   });
 });

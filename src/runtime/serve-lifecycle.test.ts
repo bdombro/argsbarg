@@ -201,6 +201,40 @@ test("explicit unconfigured services fail before binding", async () => {
   await assert.rejects(app.serveHttp({ port: 0 }, ["http", "mcp"]), /not configured: mcp/);
 });
 
+test("the app's MCP transport cannot be changed by a launch command", async () => {
+  let mustRejectBeforeResolvingListeners = false;
+  const stdio = argsbarg({
+    key: "stdio-only",
+    description: "Local plugin with an independent REST service.",
+    version: "1.0.0",
+    commands: [],
+    http: { routes: [] },
+    mcp: { tools: [] },
+    server: {
+      listeners: () => {
+        assert.equal(mustRejectBeforeResolvingListeners, false, "HTTP bind config was reached");
+        return { tcp: { port: 0 } };
+      },
+    },
+  });
+  const http = argsbarg({
+    key: "http-only",
+    description: "Hosted tool app.",
+    version: "1.0.0",
+    commands: [],
+    mcp: { transport: "http", tools: [] },
+  });
+  mustRejectBeforeResolvingListeners = true;
+  await assert.rejects(stdio.run(["serve", "mcp"]), /serves MCP over stdio/);
+  await assert.rejects(http.run(["serve", "mcp", "--stdio"]), /serves MCP over HTTP/);
+
+  const runtime = stdio as unknown as {
+    createNativeHttpMounts(): readonly import("../server/listener.ts").HttpMount[];
+  };
+  assert.ok(runtime.createNativeHttpMounts().some((mount) => mount.claims.some(({ path }) => path === "/api")));
+  assert.ok(runtime.createNativeHttpMounts().every((mount) => mount.claims.every(({ path }) => path !== "/mcp")));
+});
+
 test("stdio serve rejects every malformed grammar before MCP I/O", async () => {
   const app = argsbarg({
     key: "stdio-selection",

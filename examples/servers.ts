@@ -102,6 +102,7 @@ const app = argsbarg({
   },
   key: "servers.ts",
   mcp: {
+    transport: "http",
     guard: ({ locals }) => allow({ caller: locals.caller ?? "local-demo" }),
     http: {
       middleware: (_request, { headers }) => ({

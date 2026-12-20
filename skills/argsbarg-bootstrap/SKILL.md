@@ -25,11 +25,12 @@ Before choosing a template, determine
 
 Ask one focused question if these choices materially affect the scaffold. If the request is already precise, proceed
 
-Prefer the existing `argsbarg create` scaffold:
+For an interactive scaffold, run `npx argsbarg@latest create my-app`. In a
+noninteractive session, supply the app key and the GitHub release repository.
+Replace `my-app` and `your-org/my-app` with the user's choices.
 
 ```bash
-npx argsbarg@latest create <app-key>
-npx argsbarg@latest create <app-key> --template api --yes
+npx argsbarg@latest create my-app --template api --key my-app --release-repo your-org/my-app --yes
 ```
 
 `create` is deterministic scaffolding, not an app-design inference engine. Do not reinterpret one requested surface as authorization to enable another
@@ -43,7 +44,7 @@ Keep each surface independent:
 - CLI: `command()`
 - REST: `route()`
 - JSON-RPC: `method()`
-- MCP: `tool()`
+- MCP tools use `tool()`. Add `prompt()` and async resource readers when the app needs them. For v10, stdio is the default and `mcp.transport: "http"` selects HTTP
 
 Share schemas and domain functions, not transport bindings. Do not derive a route, method, or tool from a CLI command
 

@@ -7,21 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.0.0] - 2026-12-20
+
 ### Added
 
-- Register text guides with `mcp.resources`. Stdio clients can list and read them with `resources/list` and `resources/read`. Tool-only clients can call the generated `mcp_resource_read` tool. Both read paths apply the configured MCP surface guard. [Instructions and guides](docs/mcp.md#instructions-and-guides)
+- Register reusable prompts with `prompt()` and `mcp.prompts`. A supporting client can offer them like slash commands, collect the arguments, and load the prompt messages into the conversation. [Prompts](docs/mcp.md#prompts-and-parameterized-resources)
+- Register fixed resource addresses and `:param` paths in one `mcp.resources` list. Clients can discover both forms and read a concrete address directly or with `mcp_resource_read`. Both read paths apply the MCP surface guard. [Resource readers](docs/mcp.md#prompts-and-parameterized-resources)
 - Return native MCP content, such as images and resource links, by setting `resultMode: "mcp"` and returning a `McpToolResult`. [Tool results](docs/mcp.md#results)
-- Verify a clean install of the packed agent-plugin example with `just mcp-plugin-smoke`. The shipped example demonstrates a tool call and both ways to read a bundled guide. [Packed plugin smoke](docs/developing.md#packed-mcp-plugin-smoke)
+- Verify a clean install of the packed agent-plugin example and a separate HTTP app with `just mcp-plugin-smoke`. [Packed plugin smoke](docs/developing.md#packed-mcp-plugin-smoke)
+- Return a resumable task reference from a tool when the client declares Tasks support. The app supplies `get`, `update`, and `cancel` callbacks and owns the job state. Clients can reconnect and poll using the original task ID. [Tasks](docs/mcp.md#tasks)
+- Offer live task status updates over HTTP or stdio with a `watch` callback. Clients can stop receiving updates while the job continues. On orderly shutdown, the server sends a cancellation notice and completes each active subscription. [Durable jobs](docs/use-cases/tasks.md)
 
 ### Changed
 
-- Require Node 22.18.0 or later for Argsbarg and its Node templates.
-- `serve mcp --stdio` uses MCP SDK 2.6.0 and serves protocol revision `2026-07-28`. This revision carries protocol metadata per request and offers optional `server/discover`. Argsbarg rejects the `initialize` handshake used by `2025-11-25` and earlier revisions. Keep stdin open until expected replies arrive because EOF cancels pending calls. [Stdio launch](docs/mcp.md#launch)
-- SDK stdio serves ordinary tools and resources. For v9-style `mcp.tasks` providers, use the retained HTTP adapter. Local `mcp call` and one-shot `--relay` remain available. [Tasks over HTTP](docs/mcp.md#tasks) · [Local mirror and relay](docs/mcp.md#local-mirror-and-relay)
+- **Breaking:** Each MCP app selects one transport. Stdio is the default. HTTP apps must set `mcp.transport: "http"` and use `serve mcp`. [Transport setup and HTTP headers](docs/mcp.md#launch)
+- **Breaking:** Replace `mcp.resources[].text` with `read: async () => "Guide text"`. Each read calls the app again and awaits a string. [Instructions and guides](docs/mcp.md#instructions-and-guides)
+- **Breaking:** Require Node 22.18.0 or later for Argsbarg and its Node templates.
+- **Breaking:** Serve MCP revision `2026-07-28` with a patched TypeScript SDK 2.6.0. Clients send protocol metadata with each request and can use `server/discover`. HTTP POSTs use JSON, and resource reads include the concrete URI in `Mcp-Name`. The package includes an optional client tarball for reading acknowledged task IDs. [HTTP launch](docs/mcp.md#launch) · [Patched SDK](vendor/mcp-sdk/README.md)
+- The release workflow keeps the package manifest and lockfile versions in sync.
+- Add v10 upgrade instructions and refresh the examples, MCP client configuration, and authoring skills. [Upgrade guide](README.md#upgrade-to-v10)
 
 ### Removed
 
 - Remove keyed `children` app mounts and the `ChildAppMount` and `ChildSurface` types. Apps using mounted namespaces or credential prefixes must declare the intended names and credential lookups explicitly. [Keyed child migration](docs/use-cases/child-apps.md)
+
+### Fixed
+
+- Update the agent-plugin example's stdio authorization and guide test for v10's invocation context and async resource readers.
 
 ### Security
 
@@ -1330,7 +1342,8 @@ const cli = { ... } satisfies CliProgram;  // or : CliProgram
 - Migrate schemas: rename every `children` property to **`commands`**; move positional definitions to **`CliPositional`** objects on `positionals` and strip `positional` / `argMin` / `argMax` from flag definitions under `options` (flags only carry `name`, `description`, `kind`, and optional `shortName`).
 - Imports: use `CliPositional` where needed; replace `CliOptionDef` with `CliOption` or `CliPositional` as appropriate.
 
-[Unreleased]: https://github.com/bdombro/argsbarg/compare/v9.3.0...HEAD
+[Unreleased]: https://github.com/bdombro/argsbarg/compare/v10.0.0...HEAD
+[10.0.0]: https://github.com/bdombro/argsbarg/releases/tag/v10.0.0
 [9.3.0]: https://github.com/bdombro/argsbarg/releases/tag/v9.3.0
 [9.2.0]: https://github.com/bdombro/argsbarg/releases/tag/v9.2.0
 [9.1.0]: https://github.com/bdombro/argsbarg/releases/tag/v9.1.0

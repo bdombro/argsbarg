@@ -45,28 +45,6 @@ function parseBump(s: string | undefined): Bump {
   usage();
 }
 
-/** Returns the next `x.y.z` version for the given `major` | `minor` | `patch` segment. */
-function bumpSemver(version: string, part: Bump): string {
-  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(version.trim());
-  if (!m) {
-    throw new Error(`package.json version must be semver x.y.z, got: ${JSON.stringify(version)}`);
-  }
-  let major = Number(m[1]);
-  let minor = Number(m[2]);
-  let patch = Number(m[3]);
-  if (part === "major") {
-    major += 1;
-    minor = 0;
-    patch = 0;
-  } else if (part === "minor") {
-    minor += 1;
-    patch = 0;
-  } else {
-    patch += 1;
-  }
-  return `${major}.${minor}.${patch}`;
-}
-
 /** Returns stdout from a successful subprocess, trimmed; throws if the command fails. */
 function runCapture(cmd: string[], cwd: string = repoRoot): string {
   const [bin, ...args] = cmd;
@@ -218,24 +196,20 @@ function joinFile(root: string, segment: string): string {
 }
 
 const bump = parseBump(process.argv[2]);
-
-const pkgPath = joinFile(repoRoot, "package.json");
-const pkgText = await readFile(pkgPath, "utf8");
-const pkg = JSON.parse(pkgText) as { name: string; version: string };
-const nextVersion = bumpSemver(pkg.version, bump);
-const releaseDate = new Date().toISOString().slice(0, 10);
-
-pkg.version = nextVersion;
-await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
-
-const changelogPath = joinFile(repoRoot, "CHANGELOG.md");
-const changelog = await readFile(changelogPath, "utf8");
-const promoted = promoteChangelog(changelog, nextVersion, releaseDate);
 const origin = runCapture(["git", "remote", "get-url", "origin"], repoRoot);
 const repoBase = githubRepoBaseFromOrigin(origin);
 if (repoBase === null) {
   throw new Error(`Could not parse GitHub repo URL from origin: ${JSON.stringify(origin)}`);
 }
+
+const changelogPath = joinFile(repoRoot, "CHANGELOG.md");
+const changelog = await readFile(changelogPath, "utf8");
+run("npm version", ["npm", "version", bump, "--no-git-tag-version", "--ignore-scripts"]);
+const pkgPath = joinFile(repoRoot, "package.json");
+const pkg = JSON.parse(await readFile(pkgPath, "utf8")) as { name: string; version: string };
+const nextVersion = pkg.version;
+const releaseDate = new Date().toISOString().slice(0, 10);
+const promoted = promoteChangelog(changelog, nextVersion, releaseDate);
 const nextChangelog = appendChangelogLinkDefinitions(promoted, repoBase);
 await writeFile(changelogPath, nextChangelog);
 

@@ -102,7 +102,7 @@ test("package root exports MCP Tasks provider and handler types", () => {
 });
 
 test("package root exposes guide and rich tool declarations", () => {
-  const guide: McpResource = { uri: "example://guide", name: "Guide", text: "Read this." };
+  const guide: McpResource = { uri: "example://guide", name: "Guide", read: async () => "Read this." };
   const result: McpToolResult = { content: [{ type: "text", text: "Hello" }] };
   const app = argsbarg({
     key: "example",

@@ -1,9 +1,7 @@
-# Copilot CLI
+# GitHub Copilot CLI
 
-Configure the one app executable as a stdio command:
+Register the app as a stdio server using the [Copilot CLI MCP command](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#copilot-mcp-subcommand).
 
-```json
-{ "command": "myapp", "args": ["serve", "mcp", "--stdio"] }
+```sh
+copilot mcp add myapp -- myapp serve mcp --stdio
 ```
-
-Local fixtures cover framing and dispatch, not real Copilot negotiation, auth, Tasks, or host UI behavior.

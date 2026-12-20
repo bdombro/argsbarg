@@ -44,6 +44,7 @@ test("REST and MCP share the Origin policy and reject before admission", async (
         hooks: { onRequest: () => { admitted.push("/api"); } },
       },
       mcp: {
+        transport: "http",
         tools: [tool()({
           name: "origin_probe",
           description: "Checks browser admission.",
@@ -75,6 +76,7 @@ test("REST and MCP share the Origin policy and reject before admission", async (
           method: "POST",
           headers: {
             "content-type": "application/json",
+            accept: "application/json, text/event-stream",
             "mcp-method": "tools/list",
             "mcp-protocol-version": "2026-07-28",
           },
@@ -402,7 +404,7 @@ test("app hooks wrap every native and local-mirror invocation once", async () =>
     hooks,
     http: { routes: [rest] },
     jsonRpc: { methods: [rpc] },
-    mcp: { tools: [tool] },
+    mcp: { transport: "http", tools: [tool] },
   });
 
   assert.equal((await app.invoke(["api", "POST", "/api/hook"], { stdin: '{"value":"rest"}' })).exitCode, 0);
@@ -438,7 +440,13 @@ test("app hooks wrap every native and local-mirror invocation once", async () =>
   );
   const mcpRequest = new Request("http://localhost/mcp", {
     method: "POST",
-    headers: { "mcp-method": "tools/call", "mcp-name": "hookMcp", "mcp-protocol-version": "2026-07-28" },
+    headers: {
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-method": "tools/call",
+      "mcp-name": "hookMcp",
+      "mcp-protocol-version": "2026-07-28",
+    },
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: 1,

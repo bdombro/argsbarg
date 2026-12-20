@@ -3,7 +3,7 @@ Transport-neutral routing for MCP 2026 discovery, catalog listing, and tool call
 It performs exact registry lookup and is the only bridge from decoded protocol data to D2 invocation.
 */
 
-import { type CallToolResult, specTypeSchemas } from "@modelcontextprotocol/server";
+import { type CallToolResult, specTypeSchemas } from "#mcp-server";
 import { AppError } from "../core/errors.ts";
 import type { InvocationBase, InvocationOutcome } from "../core/invocation.ts";
 import {
@@ -18,7 +18,6 @@ import {
   mcpErrorResponse,
 } from "./protocol.ts";
 import type { McpRegisteredTool, McpRegistry } from "./registry.ts";
-import type { TaskSubscription } from "./task-subscriptions.ts";
 import {
   encodeMcpTaskReference,
   McpTasksRequiredError,
@@ -49,8 +48,6 @@ export interface McpDispatchRequest<Seed extends object> {
   readonly instructions?: string;
   /** Optional configured app-owned Tasks provider runtime. */
   readonly tasks?: McpTaskRuntime;
-  /** Adapter will consume any prepared streaming subscription. */
-  readonly streamSubscriptions?: boolean;
 }
 
 /** Transport-neutral response emitted for a request, or `undefined` for a notification. */
@@ -78,24 +75,6 @@ export async function dispatchMcpRequestDetailed<Seed extends object>(
         supported: [MCP_PROTOCOL_VERSION],
       }),
     };
-  }
-  if (request.method === "subscriptions/listen") {
-    const filter = request.params.notifications;
-    if (!isRecord(filter)) {
-      return { response: mcpErrorResponse(request.id, -32_602, "Invalid subscription filter") };
-    }
-    if (Object.hasOwn(filter, "taskIds")) {
-      if (!supportsTasks(request)) return { response: missingMcpCapabilities(request.id) };
-      const { taskIds } = filter;
-      if (!Array.isArray(taskIds) || !taskIds.every((id) => typeof id === "string" && id.length > 0)) {
-        return { response: mcpErrorResponse(request.id, -32_602, "Invalid task IDs") };
-      }
-      if (dispatch.streamSubscriptions && dispatch.tasks !== undefined) {
-        const prepared = await dispatch.tasks.subscribe(request, taskIds, dispatch.base, dispatch.serverInfo);
-        return "response" in prepared ? prepared : { response: undefined, subscription: prepared.subscription };
-      }
-    }
-    return { response: mcpErrorResponse(request.id, -32_601, "Method not found") };
   }
   if (request.method === "tools/list" && "cursor" in request.params) {
     return {
@@ -166,7 +145,7 @@ export async function dispatchMcpRequestDetailed<Seed extends object>(
     argumentsValue,
     dispatch.base,
     dispatch.serverInfo,
-    dispatch.tasks?.access(request, entry.name),
+    dispatch.tasks?.access(supportsTasks(request)),
     !supportsTasks(request),
   );
   return {
@@ -181,12 +160,13 @@ export interface McpDispatchResult {
   readonly response: McpDispatchResponse;
   /** Exact D2 outcome when argument unwrapping reached registered invocation. */
   readonly outcome?: InvocationOutcome<unknown>;
-  /** Prepared task stream; the adapter owns delivery and disposal. */
-  readonly subscription?: TaskSubscription;
 }
 
 /** Unique marker returned when a declared wire wrapper is malformed. */
-const invalidInputs = Symbol("invalid MCP wrapped inputs");
+export const invalidInputs = Symbol("invalid MCP wrapped inputs");
+
+/** Transport error used when an explicit input wrapper is malformed. */
+export const invalidInputsMessage = 'Invalid params: wrapped input must contain exactly one "input" key';
 
 /** One native MCP response plus output captured from the exact D2 invocation. */
 export interface McpRegisteredToolCall {
@@ -230,7 +210,7 @@ export async function executeMcpTool<Seed extends object>(
 ): Promise<McpToolExecution> {
   const inputs = unwrapInputs(entry, args);
   if (inputs === invalidInputs) {
-    return { payload: { invalidParams: 'Invalid params: wrapped input must contain exactly one "input" key' } };
+    return { payload: { invalidParams: invalidInputsMessage } };
   }
   const outcome = await entry.invoke(inputs, base, tasks);
   const payload = toolPayload(entry, outcome, missingTasksCapability);
@@ -278,7 +258,7 @@ export async function invokeMcpRegisteredTool<Seed extends object>(
 }
 
 /** Unwraps only the object-root marker declared by the registered entry. */
-function unwrapInputs(
+export function unwrapInputs(
   entry: McpRegisteredTool,
   argumentsValue: Record<string, unknown>,
 ): unknown | typeof invalidInputs {
@@ -289,13 +269,15 @@ function unwrapInputs(
 }
 
 /** Converts a terminal outcome into a tool payload without constructing a JSON-RPC response. */
-function toolPayload(
+export function toolPayload(
   /** Tool settings controlling ordinary and rich results. */
   entry: McpRegisteredTool,
   /** Terminal invocation outcome. */
   outcome: InvocationOutcome<unknown>,
   /** Whether task capability was absent at the compatibility entrypoint. */
   missingTasksCapability: boolean,
+  /** Whether this transport delegates structured output validation to the SDK. */
+  sdkValidatesOutput = false,
 ): McpToolPayload {
   if (outcome.kind === "error" && outcome.error instanceof McpTasksRequiredError && missingTasksCapability) {
     return { missingTasks: true };
@@ -307,19 +289,24 @@ function toolPayload(
     if (entry.resultMode === "mcp") {
       const rich = specTypeSchemas.CallToolResult["~standard"].validate(outcome.result);
       if (rich.issues !== undefined) return { result: toolFailure({ code: "INVALID_OUTPUT", message: "Invalid MCP tool result" }) };
-      if (rich.value.isError !== true && entry.richOutputSchema !== undefined &&
+      if (!sdkValidatesOutput && rich.value.isError !== true && entry.richOutputSchema !== undefined &&
         !entry.richOutputSchema.safeParse(rich.value.structuredContent).success) {
         return { result: toolFailure({ code: "INVALID_OUTPUT", message: "Invalid tool structured content" }) };
       }
-      JSON.stringify(rich.value);
+      if (!sdkValidatesOutput || entry.outputSchema === undefined || entry.richOutputSchema === undefined) {
+        JSON.stringify(rich.value);
+      }
       return { result: rich.value };
     }
     const value = entry.outputWrapped ? { result: outcome.result } : outcome.result;
-    const result = {
-      content: [{ type: "text" as const, text: formatContentText(value) }],
-      isError: false,
-      ...(value === undefined ? {} : { structuredContent: value as Record<string, unknown> }),
-    };
+    if (sdkValidatesOutput && entry.outputSchema !== undefined && entry.authoredOutputSchema !== undefined) {
+      return { result: {
+        content: [],
+        isError: false,
+        ...(value === undefined ? {} : { structuredContent: value }),
+      } };
+    }
+    const result = formatMcpOrdinaryResult(value);
     JSON.stringify(result);
     return { result };
   } catch (error) {
@@ -327,8 +314,20 @@ function toolPayload(
   }
 }
 
+/** Builds the ordinary structured response and its matching automatic text block. */
+export function formatMcpOrdinaryResult(
+  /** Value after any required parsing, normalization, and object-root wrapping. */
+  value: unknown,
+): CallToolResult {
+  return {
+    content: [{ type: "text", text: formatContentText(value) }],
+    isError: false,
+    ...(value === undefined ? {} : { structuredContent: value }),
+  };
+}
+
 /** Preserves the stable failure code when a result cannot be sent. */
-function serializationFailure(
+export function serializationFailure(
   /** Error raised while preparing an invocation result. */
   error: unknown,
 ): CallToolResult {

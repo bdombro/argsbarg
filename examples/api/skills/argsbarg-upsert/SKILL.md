@@ -28,7 +28,7 @@ Find the installed Argsbarg version and package manager, then inspect only relev
 
 Read the installed package's `docs/cli-program.md`, `docs/schemas.md`, `docs/http-server.md`, and `docs/mcp.md`, plus `docs/use-cases/` when the request concerns policy, settings, gateways, durable work, or children. Match the installed version rather than assuming the current repository API
 
-Before editing, search for the requested command, route, method, tool, packaging target, and documentation. Reuse the existing declaration or implementation when present
+Before editing, search for the requested declaration, packaging target, and documentation. For MCP, check tools, prompts, and resource readers. Reuse the existing declaration or implementation when present
 
 ## Apply an upsert
 
@@ -47,6 +47,8 @@ Repeated requests must be idempotent: update an existing declaration instead of 
 When the request could benefit from an update, check published npm versions and the official Argsbarg GitHub changelog. Ignore `[Unreleased]` for installed-version guidance. Surface only fixes urgent for the app or relevant to the requested outcome
 
 If the check is unavailable, continue against the installed version where possible. Do not upgrade automatically and do not infer that the latest version is safe for the app
+
+When moving an app to v10, set `mcp.transport: "http"` for its existing HTTP MCP mount. Replace each resource's `text` with an async `read` callback that returns the string. If the app used `children`, follow the installed package's `docs/use-cases/child-apps.md` migration guide
 
 ## Verify the changed intent
 

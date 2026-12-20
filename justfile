@@ -83,6 +83,10 @@ lint:
 mcp-plugin-smoke: build
     node --test scripts/mcp-plugin-smoke.test.ts
 
+# Check saved task readback and push through the built CLI
+mcp-tasks-smoke: build
+    node --test scripts/mcp-tasks-smoke.test.ts scripts/mcp-task-push-smoke.test.ts
+
 # Bump version, test, build, tag, and publish to GitHub + npm
 release bump: test build
     node scripts/release.ts {{bump}}

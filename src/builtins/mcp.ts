@@ -29,8 +29,17 @@ const MCP_SERVE_OPTIONS: readonly CommandOption[] = [
 ];
 
 /** Built-in `mcp` router with explicit service and bundle subcommands. */
-export function cliBuiltinMcpCommand(_program: AppSpec): CommandGroup {
-  const lines = [
+export function cliBuiltinMcpCommand(
+  /** App that owns the transport selection. */
+  program: AppSpec,
+): CommandGroup {
+  const isHttp = program.mcp?.transport === "http";
+  const lines = isHttp ? [
+    "HTTP MCP server.",
+    "",
+    "  serve mcp",
+    "",
+  ] : [
     "Stdio MCP server. Add to Cursor, Claude Code, or Claude Desktop:",
     "",
     "  command: {argsbarg:program}",
@@ -46,9 +55,9 @@ export function cliBuiltinMcpCommand(_program: AppSpec): CommandGroup {
 
   return {
     key: "mcp",
-    description: "MCP server and bundle tools.",
+    description: isHttp ? "MCP server tools." : "MCP server and bundle tools.",
     notes: lines.join("\n"),
     options: [...MCP_SERVE_OPTIONS],
-    commands: [bundle],
+    commands: isHttp ? [] : [bundle],
   };
 }

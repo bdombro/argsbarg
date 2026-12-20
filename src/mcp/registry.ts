@@ -3,7 +3,8 @@ Immutable MCP tool catalog shared by discovery and dispatch.
 It owns wire-schema copies, deterministic ordering, and exact name lookup.
 */
 
-import type { CallToolResult } from "@modelcontextprotocol/server";
+import type { CallToolResult } from "#mcp-server";
+import { types } from "node:util";
 import { z } from "zod";
 import { AppError } from "../core/errors.ts";
 import type {
@@ -50,6 +51,8 @@ export interface McpToolEntry<
   readonly inputSchema: Readonly<Record<string, unknown>>;
   /** Optional object-rooted JSON Schema emitted for structured output. */
   readonly outputSchema?: Readonly<Record<string, unknown>>;
+  /** Authored schema used to validate ordinary or rich structured output. */
+  readonly authoredOutputSchema?: z.ZodType;
   /** Optional advisory MCP tool annotations. */
   readonly annotations?: Readonly<Record<string, unknown>>;
   /** Whether callers must put the authored input under the `input` object-root marker. */
@@ -80,6 +83,10 @@ export interface McpToolRegistration<Seed extends object = object> {
   readonly inputSchema: Readonly<Record<string, unknown>>;
   /** Optional object-rooted JSON Schema emitted for structured output. */
   readonly outputSchema?: Readonly<Record<string, unknown>>;
+  /** Authored input schema used by the SDK before guard and handler execution. */
+  readonly authoredInputSchema?: z.ZodType;
+  /** Authored schema used to validate ordinary or rich structured output. */
+  readonly authoredOutputSchema?: z.ZodType;
   /** Optional advisory MCP tool annotations. */
   readonly annotations?: Readonly<Record<string, unknown>>;
   /** Whether callers must put the authored input under the `input` object-root marker. */
@@ -92,9 +99,14 @@ export interface McpToolRegistration<Seed extends object = object> {
   readonly richOutputSchema?: z.ZodType;
   /** Typed closure that invokes the concrete declaration without exposing it to the heterogeneous registry. */
   invoke(
+    /** Authored input before parsing, also used by invocation hooks. */
     rawInputs: unknown,
+    /** Source, cancellation, and locals for this request. */
     base: InvocationBase<Seed>,
+    /** Capability-aware task helper exposed to the MCP handler. */
     tasks?: McpTaskAccess,
+    /** Inputs already validated by the SDK. */
+    parsedInputs?: { readonly value: unknown },
   ): Promise<InvocationOutcome<unknown>>;
   /** Recompiles one public tool declaration with the accepted MCP surface guard. */
   withSurfaceGuard?(guard: Guard<unknown, Seed, object> | undefined): McpToolRegistration<Seed>;
@@ -110,6 +122,10 @@ export interface McpRegisteredTool<Seed extends object = object> {
   readonly inputSchema: Readonly<Record<string, unknown>>;
   /** Frozen optional object-rooted JSON Schema for structured output. */
   readonly outputSchema?: Readonly<Record<string, unknown>>;
+  /** Authored input schema used by the SDK before guard and handler execution. */
+  readonly authoredInputSchema?: z.ZodType;
+  /** Authored schema used to validate ordinary or rich structured output. */
+  readonly authoredOutputSchema?: z.ZodType;
   /** Frozen optional advisory annotations. */
   readonly annotations?: Readonly<Record<string, unknown>>;
   /** Whether the dispatcher unwraps the `input` marker before invocation. */
@@ -126,10 +142,24 @@ export interface McpRegisteredTool<Seed extends object = object> {
     base: InvocationBase<Seed>,
     tasks?: McpTaskAccess,
   ): Promise<InvocationOutcome<unknown>>;
+  /** Runs the underlying declaration after the SDK validates the authored input. */
+  invokeUndecorated(
+    rawInputs: unknown,
+    base: InvocationBase<Seed>,
+    tasks: McpTaskAccess,
+    parsedInputs: { readonly value: unknown },
+  ): Promise<InvocationOutcome<unknown>>;
+  /** Wraps SDK input validation and invocation in the same runtime lifecycle as raw calls. */
+  decorateInvoke?(
+    invoke: () => Promise<InvocationOutcome<unknown>>,
+    rawInputs: unknown,
+    base: InvocationBase<Seed>,
+    tasks: McpTaskAccess,
+  ): Promise<InvocationOutcome<unknown>>;
 }
 
 /** Immutable wire-only tool definition returned to protocol discovery. */
-export type McpToolView = Omit<McpRegisteredTool, "invoke" | "inputWrapped" | "outputWrapped" | "resultMode" | "richOutputSchema">;
+export type McpToolView = Pick<McpRegisteredTool, "name" | "description" | "inputSchema" | "outputSchema" | "annotations">;
 
 /** Fixed startup catalog used by both MCP discovery and invocation lookup. */
 export class McpRegistry<Seed extends object = object> {
@@ -148,24 +178,35 @@ export class McpRegistry<Seed extends object = object> {
   ) {
     const byName = new Map<string, McpRegisteredTool<Seed>>();
     const resources = options.resources;
-    const guide = resources?.list()[0];
-    const registrations = guide === undefined || resources === undefined
+    const decorate = options.decorateInvoke;
+    const exampleUri = resources?.list()[0]?.uri ?? resources?.listTemplates()[0]?.uriTemplate;
+    const registrations = exampleUri === undefined || resources === undefined
       ? entries
       : [...entries, tool<Seed>()({
           name: MCP_RESOURCE_READ,
-          description: `Read an MCP resource guide such as ${guide.uri} by URI.`,
+          description: `Read an MCP resource by concrete URI. A registered URI or template is ${exampleUri}.`,
           inputSchema: z.strictObject({ uri: z.string() }),
           outputSchema: z.strictObject({ uri: z.string(), text: z.string(), mimeType: z.string().optional() }),
           annotations: { readOnlyHint: true },
-          handler: ({ inputs }) => {
+          /** Loads text with the current request context after the MCP surface guard. */
+          handler: async ({ inputs, mcp: _mcp, ...base }) => {
             const resource = resources.lookup(inputs.uri);
             if (resource === undefined) {
               throw new AppError("MCP resource not found", { code: "MCP_RESOURCE_NOT_FOUND" });
             }
+            const { read, uri, params, mimeType } = resource;
+            const pending = read({ ...base, uri, params });
+            if (!types.isPromise(pending)) {
+              throw new TypeError("MCP resource read must return a Promise<string>");
+            }
+            const text = await pending;
+            if (typeof text !== "string") {
+              throw new TypeError("MCP resource read must resolve to a string");
+            }
             return {
-              uri: resource.uri,
-              text: resource.text,
-              ...(resource.mimeType === undefined ? {} : { mimeType: resource.mimeType }),
+              uri,
+              text,
+              ...(mimeType === undefined ? {} : { mimeType }),
             };
           },
         })];
@@ -178,20 +219,30 @@ export class McpRegistry<Seed extends object = object> {
       const entry = original.withSurfaceGuard?.(options.guard) ?? original;
       if (entry.name.length === 0) throw new TypeError("MCP tool name must not be empty");
       if (byName.has(entry.name)) throw new TypeError(`Duplicate MCP tool name: ${entry.name}`);
-      const registered: McpRegisteredTool<Seed> = Object.freeze({
+      const registered = Object.freeze<McpRegisteredTool<Seed>>({
         name: entry.name,
         description: entry.description,
         inputSchema: cloneWireValue(entry.inputSchema),
         ...(entry.outputSchema === undefined ? {} : { outputSchema: cloneWireValue(entry.outputSchema) }),
+        ...(entry.authoredInputSchema === undefined ? {} : { authoredInputSchema: entry.authoredInputSchema }),
+        ...(entry.authoredOutputSchema === undefined ? {} : { authoredOutputSchema: entry.authoredOutputSchema }),
         ...(entry.annotations === undefined ? {} : { annotations: cloneWireValue(entry.annotations) }),
         inputWrapped: entry.inputWrapped ?? false,
         outputWrapped: entry.outputWrapped ?? false,
         ...(entry.resultMode === undefined ? {} : { resultMode: entry.resultMode }),
         ...(entry.richOutputSchema === undefined ? {} : { richOutputSchema: entry.richOutputSchema }),
+        /** Runs an invocation whose entry point supplies raw input. */
         invoke: (rawInputs: unknown, base: InvocationBase<Seed>, tasks?: McpTaskAccess) =>
-          options.decorateInvoke === undefined
+          decorate === undefined
             ? entry.invoke(rawInputs, base, tasks)
-            : options.decorateInvoke(entry.name, entry.invoke, rawInputs, base, tasks),
+            : decorate(entry.name, entry.invoke, rawInputs, base, tasks),
+        /** Runs the underlying declaration using SDK-validated inputs. */
+        invokeUndecorated: (rawInputs, base, tasks, parsedInputs) => entry.invoke(rawInputs, base, tasks, parsedInputs),
+        ...(decorate === undefined ? {} : {
+          /** Supplies the same invocation decorator before the SDK validates raw input. */
+          decorateInvoke: (invoke, rawInputs, base, tasks) =>
+            decorate(entry.name, invoke, rawInputs, base, tasks),
+        }),
       });
       byName.set(entry.name, registered);
     }
@@ -238,8 +289,8 @@ export function createMcpRegistry<Seed extends object>(
 
 /** Options applied once while constructing one immutable MCP registry. */
 export interface McpRegistryOptions<Seed extends object> {
-  /** Optional guide snapshot that supplies the standard fallback tool. */
-  readonly resources?: McpResources;
+  /** Optional resource catalog that supplies the standard fallback tool. */
+  readonly resources?: McpResources<Seed>;
   /** MCP surface guard compiled before each authored tool operation guard. */
   readonly guard?: Guard<unknown, Seed, object>;
   /** Optional package-runtime wrapper applied to the concrete registry invocation. */
@@ -263,11 +314,13 @@ export function registerMcpTool<InputSchema extends z.ZodType, Result, Locals ex
 ): McpToolRegistration<Seed> {
   const declaration: typeof entry.declaration = {
     ...entry.declaration,
+    /** Arms progress delivery when guard work reaches the application handler. */
     handler: (context: InvocationContext<z.output<InputSchema>, Locals>) => {
       markMcpHandlerStarted(context.locals);
       return entry.declaration.handler(context);
     },
   };
+  /** Binds the tool and any surface guard with a common raw or already validated invocation. */
   const register = (surfaceGuard: Guard<unknown, Seed, object> | undefined): McpToolRegistration<Seed> => {
     const surfacedDeclaration = {
       ...declaration,
@@ -277,23 +330,32 @@ export function registerMcpTool<InputSchema extends z.ZodType, Result, Locals ex
       ),
     };
     return {
-    name: entry.name,
-    description: entry.description,
-    inputSchema: entry.inputSchema,
-    ...(entry.outputSchema === undefined ? {} : { outputSchema: entry.outputSchema }),
-    ...(entry.annotations === undefined ? {} : { annotations: entry.annotations }),
-    ...(entry.inputWrapped === undefined ? {} : { inputWrapped: entry.inputWrapped }),
-    ...(entry.outputWrapped === undefined ? {} : { outputWrapped: entry.outputWrapped }),
-    ...(entry.resultMode === undefined ? {} : { resultMode: entry.resultMode }),
-    ...(entry.richOutputSchema === undefined ? {} : { richOutputSchema: entry.richOutputSchema }),
-      invoke: (rawInputs, base, tasks) => {
+      name: entry.name,
+      description: entry.description,
+      inputSchema: entry.inputSchema,
+      ...(entry.outputSchema === undefined ? {} : { outputSchema: entry.outputSchema }),
+      authoredInputSchema: declaration.inputSchema,
+      ...(entry.authoredOutputSchema === undefined ? {} : { authoredOutputSchema: entry.authoredOutputSchema }),
+      ...(entry.annotations === undefined ? {} : { annotations: entry.annotations }),
+      ...(entry.inputWrapped === undefined ? {} : { inputWrapped: entry.inputWrapped }),
+      ...(entry.outputWrapped === undefined ? {} : { outputWrapped: entry.outputWrapped }),
+      ...(entry.resultMode === undefined ? {} : { resultMode: entry.resultMode }),
+      ...(entry.richOutputSchema === undefined ? {} : { richOutputSchema: entry.richOutputSchema }),
+      /** Runs the authored declaration, parsing only when the caller supplied raw input. */
+      invoke: (rawInputs, base, tasks, parsedInputs) => {
         const mcpBase = {
           ...base,
           mcp: { tasks: tasks ?? unavailableMcpTaskAccess() },
         } as InvocationBase<Seed> & {
           readonly mcp: { readonly tasks: McpTaskAccess };
         };
-        return invokeBound({ declaration: surfacedDeclaration, rawInputs, base: mcpBase, forbidChdir: true });
+        return invokeBound({
+          declaration: surfacedDeclaration,
+          rawInputs,
+          base: mcpBase,
+          forbidChdir: true,
+          ...(parsedInputs === undefined ? {} : { parsedInputs: parsedInputs as { value: z.output<InputSchema> } }),
+        });
       },
       withSurfaceGuard: register,
     };
@@ -406,6 +468,7 @@ export function tool<Seed extends object = object>(): <
       description: spec.description,
       inputSchema,
       ...(outputSchema === undefined ? {} : { outputSchema }),
+      ...(spec.outputSchema === undefined ? {} : { authoredOutputSchema: spec.outputSchema }),
       ...(spec.annotations === undefined ? {} : { annotations: spec.annotations }),
       inputWrapped,
       outputWrapped,
@@ -447,13 +510,15 @@ type McpToolBuilderGuard<Input, Seed extends object, Added extends object> =
   | "public";
 
 /** Shallow merge preserving tool operation-guard additions. */
-type MergeMcpLocals<Seed extends object, Added extends object> = {
-  [Key in keyof Seed | keyof Added]: Key extends keyof Added
-    ? Added[Key]
-    : Key extends keyof Seed
-      ? Seed[Key]
-      : never;
-};
+type MergeMcpLocals<Seed extends object, Added extends object> = keyof Added extends never
+  ? Seed
+  : {
+      [Key in keyof Seed | keyof Added]: Key extends keyof Added
+        ? Added[Key]
+        : Key extends keyof Seed
+          ? Seed[Key]
+          : never;
+    };
 
 /** Deep-clones and freezes JSON-shaped wire metadata without retaining caller-owned objects. */
 function cloneWireValue<T>(value: T): Readonly<T> {

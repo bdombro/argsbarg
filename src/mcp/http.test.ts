@@ -3,14 +3,15 @@ Focused tests for the exact MCP HTTP mount boundary.
 They cover admission, header routing, status framing, protocol JSON, first-progress SSE, and disconnect isolation.
 */
 
+import { DEFAULT_MAX_REQUEST_BODY_SIZE } from "#mcp-server";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { deny, type InvocationBase } from "../core/invocation.ts";
 import { z } from "zod";
-import type { HttpMountContext } from "../server/listener.ts";
-import type { McpDispatchResponse } from "./dispatcher.ts";
-import { createMcpHttpMount, type McpHttpMiddlewareContext } from "./http.ts";
-import { createMcpRegistry, MCP_HANDLER_STARTED, type McpToolRegistration, tool as declareTool } from "./registry.ts";
+import { allow, deny, type InvocationBase } from "../core/invocation.ts";
+import { type HttpMountContext, startHttpListener } from "../server/listener.ts";
+import { createMcpHttpMount, type McpHttpMiddleware } from "./http.ts";
+import { createMcpRegistry, type McpToolRegistration, tool as declareTool } from "./registry.ts";
+import { createMcpResources } from "./resources.ts";
 
 /** Stable server identity used by all MCP HTTP fixtures. */
 const SERVER_INFO = { name: "fixture-app", version: "1.0.0" } as const;
@@ -86,56 +87,27 @@ function mountContext(controller = new AbortController()): HttpMountContext {
   return { signal: controller.signal };
 }
 
-/** Creates a wire-only fixture tool whose invocation closure observes the exact adapter base. */
+/** Registers an ordinary Argsbarg tool to exercise native SDK dispatch. */
 function tool(
   name: string,
-  invoke: (base: InvocationBase<Seed>) => Promise<
-    | { readonly kind: "ok"; readonly result: unknown; readonly stdout: ""; readonly stderr: "" }
-    | {
-        readonly kind: "denied";
-        readonly denial: {
-          readonly code: string;
-          readonly message: string;
-          readonly http?: { readonly status?: number; readonly headers?: Readonly<Record<string, string>> };
-        };
-        readonly stdout: "";
-        readonly stderr: "";
-      }
-    | { readonly kind: "error"; readonly error: unknown; readonly stdout: ""; readonly stderr: "" }
-  >,
+  handler: (context: InvocationBase<Seed>) => unknown,
 ): McpToolRegistration<Seed> {
-  return {
+  return declareTool<Seed>()({
     name,
     description: `Run ${name}.`,
-    inputSchema: { type: "object", additionalProperties: true },
-    invoke: (_rawInputs, base) => {
-      const reportProgress = base.locals.reportProgress;
-      const arm =
-        typeof reportProgress === "function"
-          ? (reportProgress as unknown as Record<PropertyKey, unknown>)[MCP_HANDLER_STARTED]
-          : undefined;
-      if (typeof arm === "function") arm();
-      return invoke(base);
-    },
-  };
+    inputSchema: z.strictObject({}),
+    handler,
+  });
 }
 
 /** Builds the focused mount with a fixture admission callback. */
 function fixtureMount(
   entries: readonly McpToolRegistration<Seed>[] = [],
-  middleware: (
-    request: Request,
-    context: McpHttpMiddlewareContext,
-  ) =>
-    | { readonly kind: "next"; readonly locals: Seed }
-    | { readonly kind: "respond"; readonly response: Response }
-    | Promise<
-        | { readonly kind: "next"; readonly locals: Seed }
-        | { readonly kind: "respond"; readonly response: Response }
-      > = () => ({ kind: "next", locals: { caller: "ada" } }),
+  middleware: McpHttpMiddleware<Seed> = () => ({ kind: "next", locals: { caller: "ada" } }),
 ) {
   return createMcpHttpMount({
     registry: createMcpRegistry(entries),
+    resources: createMcpResources([]),
     serverInfo: SERVER_INFO,
     instructions: "Fixture instructions.",
     middleware,
@@ -196,8 +168,13 @@ test("admits before body parsing and returns 4xx for malformed JSON or header/bo
   assert.equal(malformed.status, 400);
   assert.equal(admissionCalls, 1);
 
+  const wrongContentType = post(requestBody("tools/list"), "tools/list");
+  wrongContentType.headers.set("content-type", "text/plain");
+  assert.equal((await mount.handle(wrongContentType, mountContext())).status, 415);
+  assert.equal(admissionCalls, 2);
+
   const mismatch = await mount.handle(
-    post(requestBody("tools/call", { name: "echo", arguments: {} }), "tools/list", "echo"),
+    post(requestBody("tools/call", { name: "echo", arguments: {} }), "tools/list"),
     mountContext(),
   );
   assert.equal(mismatch.status, 400);
@@ -222,7 +199,7 @@ test("uses appropriate HTTP statuses for protocol failures and accepted notifica
   const protocol = await mount.handle(post(invalidMeta, "tools/list"), mountContext());
   assert.equal(protocol.status, 400);
   assert.equal(protocol.headers.get("content-type"), "application/json");
-  assert.equal((await protocol.json()).error.code, -32_020);
+  assert.equal((await protocol.json()).error.code, -32_602);
   const unknown = await mount.handle(post(requestBody("unimplemented"), "unimplemented"), mountContext());
   assert.equal(unknown.status, 404);
   assert.equal((await unknown.json()).error.code, -32_601);
@@ -238,20 +215,23 @@ test("passes only HTTP header source and admission locals to tool dispatch witho
   let seenLocals: Seed | undefined;
   const mount = fixtureMount(
     [
-      tool("denied", async (base) => {
-        calls += 1;
-        seenHeaders = base.headers;
-        seenLocals = base.locals;
-        return {
-          kind: "denied",
-          denial: {
+      declareTool<Seed>()({
+        name: "denied",
+        description: "Requires access.",
+        inputSchema: z.strictObject({}),
+        guard: (base) => {
+          calls += 1;
+          seenHeaders = base.headers;
+          seenLocals = base.locals;
+          assert.equal(base.source, "http");
+          assert.equal(base.env, undefined);
+          return deny({
             code: "FORBIDDEN",
             message: "No access",
             http: { status: 403, headers: { "x-internal": "never-http" } },
-          },
-          stdout: "",
-          stderr: "",
-        };
+          });
+        },
+        handler: () => assert.fail("Denied tool ran"),
       }),
     ],
     (request, context) => {
@@ -259,6 +239,7 @@ test("passes only HTTP header source and admission locals to tool dispatch witho
       assert.equal(context.method, "tools/call");
       assert.equal(context.name, "denied");
       assert.ok(request instanceof Request);
+      request.headers.set("X-Caller", "changed-by-middleware");
       return { kind: "next", locals: { caller: context.headers.get("x-caller") } };
     },
   );
@@ -304,6 +285,7 @@ test("returns HTTP/challenge denials before SSE even when a guard reports progre
   );
   const mount = createMcpHttpMount({
     registry,
+    resources: createMcpResources([]),
     serverInfo: SERVER_INFO,
     middleware: (_request, context) => ({
       kind: "next",
@@ -330,11 +312,13 @@ test("returns HTTP/challenge denials before SSE even when a guard reports progre
 test("rejects bare middleware seeds and non-Response respond branches", async () => {
   const bare = createMcpHttpMount({
     registry: createMcpRegistry<Seed>([]),
+    resources: createMcpResources([]),
     serverInfo: SERVER_INFO,
     middleware: (() => ({ caller: "bare" })) as never,
   });
   const invalidRespond = createMcpHttpMount({
     registry: createMcpRegistry<Seed>([]),
+    resources: createMcpResources([]),
     serverInfo: SERVER_INFO,
     middleware: (() => ({ kind: "respond", response: { status: 401 } })) as never,
   });
@@ -350,12 +334,7 @@ test("rejects bare middleware seeds and non-Response respond branches", async ()
 
 test("returns ordinary JSON when dispatch completes before optional first progress", async () => {
   const mount = fixtureMount([
-    tool("echo", async (base) => ({
-      kind: "ok",
-      result: { caller: base.locals.caller },
-      stdout: "",
-      stderr: "",
-    })),
+    tool("echo", (base) => ({ caller: base.locals.caller })),
   ]);
   const response = await mount.handle(
     post(requestBody("tools/call", { name: "echo", arguments: {} }), "tools/call", "echo"),
@@ -373,7 +352,7 @@ test("upgrades to SSE on first progress and emits subsequent progress plus one t
       base.locals.reportProgress?.(1, 2, "started");
       base.locals.reportProgress?.(2, 2, "finished");
       await release.promise;
-      return { kind: "ok", result: { done: true }, stdout: "", stderr: "" };
+      return { done: true };
     }),
   ]);
   const body = requestBody("tools/call", { name: "slow", arguments: {} });
@@ -385,8 +364,9 @@ test("upgrades to SSE on first progress and emits subsequent progress plus one t
   const text = await response.text();
   const events = text
     .trim()
-    .split("\n\n")
-    .map((event) => JSON.parse(event.slice("data: ".length)) as Record<string, unknown>);
+    .split("\n")
+    .filter((line) => line.startsWith("data: "))
+    .map((line) => JSON.parse(line.slice("data: ".length)) as Record<string, unknown>);
   assert.equal(events.length, 3);
   assert.equal((events[0].params as { progress: number }).progress, 1);
   assert.equal((events[1].params as { progress: number }).progress, 2);
@@ -403,7 +383,7 @@ test("cancelling a progress stream aborts only that request controller", async (
       started.resolve();
       await new Promise<void>((resolve) => base.signal.addEventListener("abort", () => resolve(), { once: true }));
       aborted.resolve();
-      return { kind: "ok", result: "cancelled", stdout: "", stderr: "" };
+      return "cancelled";
     }),
   ]);
   const body = requestBody("tools/call", { name: "stream", arguments: {} });
@@ -417,45 +397,168 @@ test("cancelling a progress stream aborts only that request controller", async (
   assert.equal(transport.signal.aborted, false);
 });
 
-test("links only the exact listener signal and isolated duplicate HTTP request ids", async () => {
+test("isolates caller locals and cancellation for concurrent loopback requests with the same MCP ID", {
+  timeout: 5_000,
+}, async () => {
   const startedA = resolvable();
   const startedB = resolvable();
   const abortedA = resolvable();
-  let calls = 0;
-  const signals: AbortSignal[] = [];
+  const releaseB = resolvable();
+  const controllerA = new AbortController();
   const mount = fixtureMount([
     tool("wait", async (base) => {
-      calls += 1;
-      signals.push(base.signal);
-      if (calls === 1) {
+      const caller = base.locals.caller;
+      assert.equal(base.headers?.get("X-CALLER"), caller);
+      if (caller === "a") {
         startedA.resolve();
         await new Promise<void>((resolve) => base.signal.addEventListener("abort", () => resolve(), { once: true }));
         abortedA.resolve();
       } else {
+        assert.equal(caller, "b");
         startedB.resolve();
+        await releaseB.promise;
+        assert.equal(base.signal.aborted, false);
       }
-      return { kind: "ok", result: { call: calls }, stdout: "", stderr: "" };
+      return { caller };
     }),
-  ]);
-  const controllerA = new AbortController();
-  const responseA = mount.handle(
-    post(requestBody("tools/call", { name: "wait", arguments: {} }, "same"), "tools/call", "wait"),
-    mountContext(controllerA),
-  );
-  const responseB = mount.handle(
-    post(requestBody("tools/call", { name: "wait", arguments: {} }, "same"), "tools/call", "wait"),
-    mountContext(),
-  );
+  ], (_request, context) => ({ kind: "next", locals: { caller: context.headers.get("x-caller") } }));
+  const listener = await startHttpListener({ mounts: [mount], targets: [{ kind: "tcp", host: "127.0.0.1", port: 0 }] });
+  try {
+    const address = listener.addresses[0];
+    assert.equal(address?.kind, "tcp");
+    const request = post(requestBody("tools/call", { name: "wait", arguments: {} }, "same"), "tools/call", "wait");
+    const body = await request.text();
+    const responseA = fetch(`${address.url}/mcp`, {
+      method: "POST",
+      body,
+      headers: { ...Object.fromEntries(request.headers), "x-caller": "a" },
+      signal: controllerA.signal,
+    });
+    const checkA = assert.rejects(responseA, { name: "AbortError" });
+    const responseB = fetch(`${address.url}/mcp`, {
+      method: "POST",
+      body,
+      headers: { ...Object.fromEntries(request.headers), "x-caller": "b" },
+    });
 
-  await Promise.all([startedA.promise, startedB.promise]);
-  controllerA.abort(new Error("disconnected"));
-  await abortedA.promise;
-  const [settledA, settledB] = await Promise.all([responseA, responseB]);
-  assert.equal(signals[0]?.aborted, true);
-  assert.equal(signals[1]?.aborted, false);
-  assert.equal(settledA.status, 200);
-  assert.equal(settledB.status, 200);
-  assert.equal(calls, 2);
+    await Promise.all([startedA.promise, startedB.promise]);
+    controllerA.abort();
+    await Promise.all([checkA, abortedA.promise]);
+    releaseB.resolve();
+    const settledB = await responseB;
+    assert.equal(settledB.status, 200);
+    assert.deepEqual((await settledB.json()).result.structuredContent, { caller: "b" });
+  } finally {
+    controllerA.abort();
+    releaseB.resolve();
+    await listener.stop({ forceAfterMs: 100 });
+  }
+});
+
+test("discovers tools and gates both resource read paths on the loopback mount", { timeout: 5_000 }, async () => {
+  const uri = "guide://http-fixture/start";
+  const resources = createMcpResources<Seed>([{ uri, name: "Start", read: async () => "# Start", mimeType: "text/markdown" }]);
+  const registry = createMcpRegistry<Seed>([tool("echo", (base) => ({ caller: base.locals.caller }))], {
+    resources,
+    guard: ({ locals }) => locals.caller === "reader" ? allow() : deny({
+      code: "AUTH_REQUIRED",
+      message: "Reader required",
+      http: { status: 401 },
+    }),
+  });
+  const mount = createMcpHttpMount({
+    registry,
+    resources,
+    serverInfo: SERVER_INFO,
+    allowedOrigins: ["https://trusted.example"],
+    middleware: (_request, context) => ({ kind: "next", locals: { caller: context.headers.get("x-caller") } }),
+  });
+  const listener = await startHttpListener({ mounts: [mount], targets: [{ kind: "tcp", host: "127.0.0.1", port: 0 }] });
+  try {
+    const address = listener.addresses[0];
+    assert.equal(address?.kind, "tcp");
+    const { url } = address;
+    /** Sends MCP through the shared Node listener with optional call-specific headers. */
+    async function send(
+      method: string,
+      params?: Record<string, unknown>,
+      name?: string,
+      headers?: Record<string, string>,
+    ): Promise<Response> {
+      const fixtureRequest = post(requestBody(method, params), method, name);
+      return fetch(`${url}/mcp`, {
+        method: "POST",
+        headers: { ...Object.fromEntries(fixtureRequest.headers), ...headers },
+        body: await fixtureRequest.text(),
+      });
+    }
+
+    assert.equal((await fetch(`${url}/mcp/extra`)).status, 404);
+    assert.equal((await send("server/discover", {}, undefined, { Origin: "https://other.example" })).status, 403);
+    const discovery = await (await send("server/discover", {}, undefined, { Origin: "https://trusted.example" })).json();
+    assert.equal(discovery.result._meta["io.modelcontextprotocol/serverInfo"].name, SERVER_INFO.name);
+    assert.equal(discovery.result.capabilities.extensions?.["io.modelcontextprotocol/tasks"], undefined);
+    const listing = await (await send("tools/list")).json();
+    assert.deepEqual(listing.result.tools.map((entry: { name: string }) => entry.name).sort(), ["echo", "mcp_resource_read"]);
+    const echoed = await (await send("tools/call", { name: "echo" }, "echo", { "x-caller": "reader" })).json();
+    assert.deepEqual(echoed.result.structuredContent, { caller: "reader" });
+    const nativeListed = await (await send("resources/list")).json();
+    assert.equal(nativeListed.result.resources[0].uri, uri);
+
+    assert.equal((await send("resources/read", { uri }, uri)).status, 401);
+    const calledWithoutAccess = await send("tools/call", { name: "mcp_resource_read", arguments: { uri } }, "mcp_resource_read");
+    assert.equal(calledWithoutAccess.status, 401);
+    const nativeRead = await (await send("resources/read", { uri }, uri, { "x-caller": "reader" })).json();
+    assert.deepEqual(nativeRead.result.contents, [{ uri, text: "# Start", mimeType: "text/markdown" }]);
+  } finally {
+    await listener.stop({ forceAfterMs: 100 });
+  }
+});
+
+test("bounds declared and streamed request bodies and closes the rejected connection on stop", {
+  timeout: 5_000,
+}, async () => {
+  let calls = 0;
+  let admitted = 0;
+  const mount = fixtureMount([
+    tool("echo", () => { calls += 1; }),
+  ], () => {
+    admitted += 1;
+    return { kind: "next", locals: {} };
+  });
+
+  const sized = post(requestBody("tools/call", { name: "echo" }), "tools/call", "echo");
+  sized.headers.set("content-length", String(DEFAULT_MAX_REQUEST_BODY_SIZE + 1));
+  assert.equal((await mount.handle(sized, mountContext())).status, 413);
+
+  const listener = await startHttpListener({ mounts: [mount], targets: [{ kind: "tcp", host: "127.0.0.1", port: 0 }] });
+  try {
+    const address = listener.addresses[0];
+    assert.equal(address?.kind, "tcp");
+    const headers = post("", "tools/call", "echo").headers;
+    const block = new Uint8Array(DEFAULT_MAX_REQUEST_BODY_SIZE / 4).fill(32);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent > DEFAULT_MAX_REQUEST_BODY_SIZE) {
+          controller.close();
+        } else {
+          sent += block.byteLength;
+          controller.enqueue(block);
+        }
+      },
+    });
+    const options: RequestInit & { duplex: "half" } = { method: "POST", headers, body, duplex: "half" };
+    const rejected = await fetch(`${address.url}/mcp`, options);
+    assert.equal(rejected.status, 413);
+    assert.match(await rejected.text(), /request body must not exceed/i);
+  } finally {
+    await listener.stop({ forceAfterMs: 100 });
+  }
+
+  assert.equal(admitted, 2);
+  assert.equal(calls, 0);
+  assert.equal(listener.state, "closed");
 });
 
 test("sanitizes unexpected admission and dispatch failures", async () => {
@@ -475,10 +578,8 @@ test("sanitizes unexpected admission and dispatch failures", async () => {
     post(requestBody("tools/call", { name: "throw", arguments: {} }), "tools/call", "throw"),
     mountContext(),
   );
-  assert.equal(failed.status, 500);
-  assert.doesNotMatch(await failed.text(), /secret/);
+  assert.equal(failed.status, 200);
+  const failureBody = await failed.text();
+  assert.equal(JSON.parse(failureBody).result.isError, true);
+  assert.doesNotMatch(failureBody, /secret/);
 });
-
-/** Compile-time evidence that protocol dispatcher responses remain the adapter's sole terminal union. */
-const responseTypeCheck: McpDispatchResponse | undefined = undefined;
-void responseTypeCheck;

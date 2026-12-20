@@ -11,7 +11,7 @@ Argsbarg MCP plugin template for Cursor and Claude Code marketplaces (Zod schema
 
 ## MCP tools
 
-Use the `echo`, `renderJson`, `status`, and `workspaces` tools when the MCP server is connected. Read `agent-plugin://guide` for tool guidance. If your client exposes tools without resource reads, call `mcp_resource_read` with that URI.
+Use the `echo`, `renderJson`, `status`, and `workspaces` tools when the MCP server is connected. Read `agent-plugin://guide` for tool guidance. If your client exposes tools without resource reads, call `mcp_resource_read` with that URI and read `structuredContent.text`.
 
 ## Execution
 
@@ -46,5 +46,4 @@ example-agent-plugin <subcommand> [options] [args]
 
 ## Install location
 
-- **Agent plugin:** plugins built with `example-agent-plugin mcp bundle` launch `serve mcp --stdio` and ship this skill.
-- **Manual:** copy or symlink `skills/example-agent-plugin/` into your agent's skill directory (for example `~/.agents/skills/example-agent-plugin/` or `~/.claude/skills/example-agent-plugin/`).
+The template's plugin manifests launch `dist/example-agent-plugin.mjs serve mcp --stdio`. For manual skill installation, copy or symlink `skills/example-agent-plugin/` into your agent's skill directory.

@@ -1,70 +1,38 @@
 /*
-Runs a synthetic mining job through the built Argsbarg stdio server.
-A real host gets timed updates; the local probe advances the job over Node IPC.
+Serves a synthetic file-backed job over the built Argsbarg stdio entry.
+The test runner acts as a worker that survives the MCP process.
 */
 
-import type { McpTask } from "../src/index.ts";
-import { EventEmitter, on } from "node:events";
+import { readFileSync, writeFileSync } from "node:fs";
 import { z } from "zod";
+import type { McpTask } from "../src/index.ts";
 
-/** Use the built public entry point without requiring dist during type checking. */
+/** Loads the same entry an installed Argsbarg app uses. */
 const { argsbarg, McpTaskNotFoundError, tool }: typeof import("../src/index.ts") =
   await import(new URL("../dist/index.js", import.meta.url).href);
 
-/** Stable ID for the one synthetic job this process can start. */
-const syntheticTaskId = "synthetic-mining-1";
+/** Shared snapshot path owned by this smoke test's temporary directory. */
+const storePath = process.env.ARGSBARG_TASK_SMOKE_STORE ?? "";
+if (storePath === "") throw new Error("Missing ARGSBARG_TASK_SMOKE_STORE");
 
-/** Fan-out for changes after the app has committed them. */
-const changes = new EventEmitter();
+/** Stable identity of the one job the fixture can enqueue. */
+const taskId = "synthetic-mining-1";
 
-/** Most recent app-owned snapshot, if the tool has started a job. */
-let task: McpTask | undefined;
-
-/** Pending step for a standalone run without the test IPC channel. */
-let timer: ReturnType<typeof setTimeout> | undefined;
-
-/** Return the committed snapshot or reject an unknown ID. */
-function getTask(id: string): McpTask {
-  if (!task || id !== task.taskId) throw new McpTaskNotFoundError();
-  return task;
-}
-
-/** Store first so polling and subscriptions see the same state. */
-function commit(snapshot: McpTask): void {
-  task = task === undefined
-    ? snapshot
-    : { ...snapshot, lastUpdatedAt: new Date(Math.max(Date.now(), Date.parse(task.lastUpdatedAt) + 1)).toISOString() };
-  changes.emit("committed", task);
-}
-
-/** Move the working task forward by one stage. */
-function advanceTask(): void {
-  if (task?.status !== "working") return;
-  if (task.statusMessage === "Queued") {
-    commit({ ...task, statusMessage: "Counted 2 of 3 rows" });
-    if (!process.send) timer = setTimeout(advanceTask, 5_000).unref();
-  } else {
-    commit({
-      ...task,
-      result: {
-        content: [{ type: "text", text: "Counted 3 synthetic rows" }],
-        resultType: "complete",
-        structuredContent: { rows: 3 },
-      },
-      status: "completed",
-      statusMessage: "Counted all rows",
-    });
+/** Gets the one saved job, if the tool has committed it. */
+function getTask(
+  /** Public ID sent by the MCP client. */
+  id: string,
+): McpTask {
+  if (id !== taskId) throw new McpTaskNotFoundError();
+  try {
+    return JSON.parse(readFileSync(storePath, "utf8")) as McpTask;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new McpTaskNotFoundError();
+    throw error;
   }
 }
 
-if (process.send) {
-  process.on("message", (message) => {
-    if (message === "advance") advanceTask();
-  });
-  process.channel?.unref();
-}
-
-/** Expose one harmless tool with no filesystem or network access. */
+/** Minimal stdio app that persists a task across server processes. */
 const app = argsbarg({
   commands: [],
   description: "Synthetic mining fixture",
@@ -72,41 +40,31 @@ const app = argsbarg({
   mcp: {
     tasks: {
       cancel: ({ taskId }) => {
-        const snapshot = getTask(taskId);
-        if (snapshot.status !== "working") return;
-        clearTimeout(timer);
-        commit({ ...snapshot, status: "cancelled", statusMessage: "Cancelled" });
+        const task = getTask(taskId);
+        if (task.status !== "working") return;
+        writeFileSync(storePath, JSON.stringify({
+          ...task,
+          status: "cancelled",
+          lastUpdatedAt: new Date().toISOString(),
+        }));
       },
       get: ({ taskId }) => getTask(taskId),
       update: ({ taskId }) => { getTask(taskId); },
-      watch: ({ taskId, signal }) => {
-        getTask(taskId);
-        const updates = on(changes, "committed", { signal });
-        return (async function* () {
-          for await (const [snapshot] of updates as AsyncIterable<[McpTask]>) {
-            yield snapshot;
-            if (snapshot.status !== "working") return;
-          }
-        })();
-      },
     },
     tools: [
       tool()({
-        description: "Start a disposable job that counts three synthetic rows.",
+        description: "Enqueue a disposable job that counts three synthetic rows.",
         handler: ({ mcp }) => {
           if (!mcp.tasks.available) return { tasksAvailable: false };
-          if (task) return { alreadyStarted: true };
           const createdAt = new Date().toISOString();
           const queued: McpTask = {
             createdAt,
             lastUpdatedAt: createdAt,
             status: "working",
-            statusMessage: "Queued",
-            taskId: syntheticTaskId,
+            taskId,
             ttlMs: null,
           };
-          commit(queued);
-          if (!process.send) timer = setTimeout(advanceTask, 3_000).unref();
+          writeFileSync(storePath, JSON.stringify(queued), { flag: "wx" });
           return mcp.tasks.reference(queued);
         },
         inputSchema: z.strictObject({}),

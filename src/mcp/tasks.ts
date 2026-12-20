@@ -3,6 +3,25 @@ MCP 2026 Tasks extension types and app-owned provider dispatch.
 Argsbarg validates and routes the protocol; apps retain execution, state, and storage.
 */
 
+import {
+  CLIENT_CAPABILITIES_META_KEY,
+  type ExtensionServerEvent,
+  type ListenContext,
+  type ListenExtension,
+  MissingRequiredClientCapabilityError,
+  PROTOCOL_VERSION_META_KEY,
+  ProtocolError,
+  ProtocolErrorCode,
+  type ServerContext,
+  type ServerExtension,
+} from "#mcp-server";
+import {
+  type DetailedTask,
+  TasksExtension,
+  type TaskStore,
+  type TaskToolResult,
+} from "#mcp-server/ext/tasks";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
 import { AppError } from "../core/errors.ts";
 import type {
@@ -34,14 +53,9 @@ import {
   isMcpTaskToolResult,
   mcpTaskInputUsesSamplingTools,
 } from "./task-payloads.ts";
-import { type TaskSubscription, type TaskWatch, untilTaskAbort } from "./task-subscriptions.ts";
 
 /** Stable extension identifier used in MCP capability negotiation. */
 export const MCP_TASKS_EXTENSION = "io.modelcontextprotocol/tasks" as const;
-
-/** Limits held task subscriptions per app and concurrent watches per subscription. */
-const MAX_TASK_SUBSCRIPTIONS = 64;
-const MAX_WATCHED_TASKS = 32;
 
 /** Throws from a tool that cannot run without negotiated Tasks. */
 export class McpTasksRequiredError extends AppError {
@@ -228,7 +242,7 @@ export type McpToolInvocationContext<Input, Seed extends object> = InvocationCon
 
 /** Common inputs supplied to an app-owned task provider operation. */
 export interface McpTaskOperationContext<Seed extends object> {
-  /** Provider-local task ID, after stripping any mount prefix. */
+  /** Exact task ID assigned by the app. */
   readonly taskId: string;
   /** Fresh operation locals produced by MCP middleware and the MCP surface guard. */
   readonly locals: Seed;
@@ -255,8 +269,9 @@ export interface McpTaskProvider<Seed extends object = Locals> {
   /** Requests cooperative cancellation and returns once that request is accepted. */
   cancel(context: McpTaskOperationContext<Seed>): MaybePromise<void>;
   /**
-   * Authorizes this caller before returning an abort-aware stream of committed snapshots.
-   * Throw McpTaskNotFoundError for inaccessible tasks. Aborting the signal stops observing, not the job.
+   * Opens a stream of complete snapshots after the caller's current snapshot is read.
+   * Authorize the caller before returning the iterable. Release the observer when the
+   * signal aborts and let the job continue independently.
    */
   watch?(context: McpTaskOperationContext<Seed>): MaybePromise<AsyncIterable<McpTask>>;
 }
@@ -271,7 +286,7 @@ export interface McpTaskDispatchResult {
 
 /** Runtime closure that accepts a task operation through one compiled D2 declaration. */
 export type McpTaskInvokeDecorator<Seed extends object> = (
-  /** Exact task method selected by the dispatcher. */
+  /** Exact task method or subscription selected by the dispatcher. */
   method: TaskMethod | "subscriptions/listen",
   /** Raw request params supplied to the one D2 parse. */
   rawInputs: unknown,
@@ -284,149 +299,153 @@ export type McpTaskInvokeDecorator<Seed extends object> = (
 /** Package-internal task runtime shared by the MCP dispatcher and native adapters. */
 export interface McpTaskRuntime {
   /** Returns request-capability-aware task helpers for one tool call. */
-  access(request: McpRequest, toolName: string): McpTaskAccess;
-  /** True when the caller opted into the 2026 Tasks extension for this request. */
-  supported(request: McpRequest): boolean;
-  /** Prepares guarded watches or returns a rejection before transport streaming starts. */
-  subscribe(
-    request: McpRequest,
-    taskIds: readonly string[],
-    base: InvocationBase<object>,
-    serverInfo: McpServerInfo,
-  ): Promise<{ readonly subscription: TaskSubscription } | { readonly response: McpErrorResponse }>;
+  access(supported: boolean): McpTaskAccess;
   /** Dispatches one validated task method through caller guards and provider callbacks. */
   dispatch(
     request: McpRequest,
     base: InvocationBase<object>,
     serverInfo: McpServerInfo,
   ): Promise<McpTaskDispatchResult>;
+  /** Executes a follow-up whose protocol envelope and Tasks capability the SDK accepted. */
+  operate(
+    /** Selected task method. */
+    method: TaskMethod,
+    /** Method parameters from the SDK's store call. */
+    params: Readonly<Record<string, unknown>>,
+    /** Current transport request's invocation base. */
+    base: InvocationBase<object>,
+    /** Current transport request's client capabilities. */
+    clientCapabilities: Readonly<Record<string, unknown>>,
+  ): Promise<TaskOperationResult>;
+  /** Starts an authorized app watch when a subscription requests this task. */
+  prepareWatch?(
+    /** Task ID selected by the client. */
+    taskId: string,
+    /** Verified caller context for this listen request. */
+    base: InvocationBase<object>,
+    /** Capabilities declared by the listening client. */
+    capabilities: Readonly<Record<string, unknown>>,
+  ): Promise<PreparedTaskWatch | undefined>;
 }
 
 /** Construction inputs for one immutable app-owned MCP task runtime. */
 export interface McpTaskRuntimeOptions<Seed extends object> {
-  /** Optional parent-app callbacks that own unprefixed task IDs. */
-  readonly provider?: McpTaskProvider<Seed>;
-  /** Parent MCP surface guard compiled before every parent task operation. */
-  readonly guard?: Guard<unknown, Seed, object>;
-  /** Optional parent hook wrapper applied around task operations. */
-  readonly decorateInvoke?: McpTaskInvokeDecorator<Seed>;
-  /** Namespaced child provider routes in addition to the optional parent provider. */
-  readonly routes?: readonly McpTaskProviderRoute<Seed>[];
-  /** Exact composed child tool ownership; `undefined` explicitly denies provider fallback. */
-  readonly childToolRoutes?: ReadonlyMap<string, string | undefined>;
-}
-
-/** One namespaced app-owned provider mounted under a composed MCP child path. */
-export interface McpTaskProviderRoute<Seed extends object> {
-  /** Stable mount prefix; wire task IDs are `${prefix}__${localTaskId}`. */
-  readonly prefix: string;
-  /** Child app callbacks. */
+  /** App callbacks that own task state and IDs. */
   readonly provider: McpTaskProvider<Seed>;
-  /** Child MCP surface guard. */
+  /** MCP surface guard applied before every task operation. */
   readonly guard?: Guard<unknown, Seed, object>;
-  /** Adds the child's scoped source and fresh mount locals. */
-  readonly prepareBase?: (base: InvocationBase<Seed>) => InvocationBase<Seed>;
-  /** Child hook/error-reporter wrapper. */
+  /** Optional app hook wrapper applied around task operations. */
   readonly decorateInvoke?: McpTaskInvokeDecorator<Seed>;
 }
 
 /** Creates one provider-backed runtime for exact 2026 Tasks extension methods. */
 export function createMcpTaskRuntime<Seed extends object>(
+  /** App-owned task callbacks and invocation policy. */
   options: McpTaskRuntimeOptions<Seed>,
 ): McpTaskRuntime {
-  const routes = createTaskRoutes(options);
-  let subscriptionCount = 0;
-  const canWatch = routes.some((route) => route.invocations.watch !== undefined);
-  const runtime: McpTaskRuntime = {
-    access: (request: McpRequest, toolName: string) =>
-      createTaskAccess(
-        supportsTasks(request) && routeForTool(routes, toolName, options.childToolRoutes) !== undefined,
-        routeForTool(routes, toolName, options.childToolRoutes),
-        routes,
-      ),
-    supported: supportsTasks,
-    subscribe: async (request, taskIds, base, serverInfo) => {
-      const id = request.id;
-      if (id === undefined) throw new TypeError("MCP subscriptions require a request ID");
-      if (!canWatch) return { response: mcpErrorResponse(id, -32_601, "Method not found") };
-      if (taskIds.length > MAX_WATCHED_TASKS) {
-        return { response: mcpErrorResponse(id, -32_602, "Too many task IDs in subscription") };
-      }
-      if (subscriptionCount >= MAX_TASK_SUBSCRIPTIONS) {
-        return { response: mcpErrorResponse(id, -32_603, "Task subscription capacity reached") };
-      }
-      subscriptionCount++;
-      const controller = new AbortController();
-      const watches: TaskWatch[] = [];
-      const capabilities = immutableCapabilities(request.meta?.clientCapabilities ?? {});
-      /** Links transport cancellation to watch preparation and reads. */
-      const abort = (): void => controller.abort(base.signal.reason);
-      base.signal.addEventListener("abort", abort, { once: true });
-      if (base.signal.aborted) abort();
-      let disposed = false;
-      const subscription: TaskSubscription = {
-        id,
-        serverInfo,
-        watches,
-        controller,
-        dispose() {
-          if (disposed) return;
-          disposed = true;
-          controller.abort();
-          base.signal.removeEventListener("abort", abort);
-          subscriptionCount--;
-          for (const { iterator } of watches) {
-            void Promise.resolve().then(() => iterator.return?.()).catch(() => {
-              // The provider signal is already aborted; teardown cannot replace the wire outcome.
-            });
-          }
-        },
+  const { provider, guard, decorateInvoke } = options;
+  const invocations = createTaskInvocations(provider, guard);
+
+  /** Applies the app's guard and invocation hooks to one provider operation. */
+  async function invokeTask(
+    /** Method selected by the current request. */
+    method: TaskMethod | "subscriptions/listen",
+    /** Parameters supplied by the request adapter. */
+    rawInputs: Readonly<Record<string, unknown>>,
+    /** Verified caller context for the operation. */
+    base: InvocationBase<object>,
+    /** Immutable capabilities declared by this caller. */
+    capabilities: Readonly<Record<string, unknown>>,
+    /** Compiled provider operation. */
+    invocation: TaskInvocations<Seed>[TaskOperation],
+  ): Promise<InvocationOutcome<unknown>> {
+    const requestBase = base as InvocationBase<Seed>;
+    /** Runs the same compiled guard and provider callback with or without app hooks. */
+    const invoke = () => invocation(rawInputs, requestBase, capabilities);
+    try {
+      return decorateInvoke === undefined ? await invoke() : await decorateInvoke(method, rawInputs, requestBase, invoke);
+    } catch (error) {
+      return { kind: "error", error, stdout: "", stderr: "" };
+    }
+  }
+
+  /** Runs a follow-up against the app provider and validates any returned snapshot. */
+  async function operate(
+    /** Exact follow-up method. */
+    method: TaskMethod,
+    /** Parameters supplied by the request adapter. */
+    params: Readonly<Record<string, unknown>>,
+    /** Fresh operation base. */
+    base: InvocationBase<object>,
+    /** Client capabilities from this operation. */
+    capabilities: Readonly<Record<string, unknown>>,
+  ): Promise<TaskOperationResult> {
+    const operation = TASK_OPERATIONS[method];
+    const taskId = params.taskId;
+    if (typeof taskId !== "string" || taskId.length === 0) {
+      return { error: { code: -32_602, message: "Invalid taskId" }, outcome: taskInvalidOutcome() };
+    }
+    const { _meta: _metaValue, ...rawInputs } = params;
+    const clientCapabilities = immutableCapabilities(capabilities);
+    const outcome = await invokeTask(method, rawInputs, base, clientCapabilities, invocations[operation]);
+    return prepareTaskOutcome(operation, outcome, taskId, clientCapabilities);
+  }
+
+  const { watch } = provider;
+  const invokeWatch = watch === undefined ? undefined : taskInvocation(
+    z.object({ taskId: z.string().min(1) }),
+    guard,
+    async (context) => {
+      const { taskId, clientCapabilities, signal } = context;
+      const current = await provider.get(context);
+      taskSnapshotForWire(current, taskId, clientCapabilities);
+      signal.throwIfAborted();
+      const snapshots = await watch.call(provider, context);
+      const iterator = snapshots[Symbol.asyncIterator]();
+      /** Releases the iterator on cancellation even while an app read is pending. */
+      const close = (): void => {
+        void Promise.resolve().then(() => iterator.return?.()).catch(() => {
+          // The signal is already aborted and the app's cleanup cannot change the response.
+        });
       };
-      const deadline = setTimeout(() => controller.abort(), 15_000);
-      try {
-        for (const taskId of new Set(taskIds)) {
-          const selected = routeForTaskId(routes, taskId);
-          const watch = selected?.route.invocations.watch;
-          if (selected === undefined || watch === undefined || controller.signal.aborted) continue;
-          const fresh = { ...base, locals: { ...base.locals }, signal: controller.signal } as InvocationBase<Seed>;
-          const selectedBase = selected.route.route.prepareBase?.(fresh) ?? fresh;
-          const rawInputs = { taskId: selected.localTaskId };
-          /** Runs the watch setup through the same guard and hooks as polling. */
-          const invoke = () => watch(rawInputs, selectedBase, capabilities);
-          const decorate = selected.route.route.decorateInvoke;
-          const outcome = await untilTaskAbort(
-            decorate === undefined ? invoke() : decorate("subscriptions/listen", rawInputs, selectedBase, invoke),
-            controller.signal,
-          );
-          if (outcome === undefined || outcome.kind === "denied") continue;
-          if (outcome.kind === "error" && outcome.error instanceof McpTaskNotFoundError) continue;
-          if (outcome.kind !== "ok" || !isTaskIterable(outcome.result)) {
-            throw new TypeError("Task watch failed to open");
-          }
-          const iterator = outcome.result[Symbol.asyncIterator]();
-          if (typeof iterator?.next !== "function") throw new TypeError("Task watch returned an invalid iterator");
-          watches.push({
-            id: taskId,
-            iterator,
-            snapshot: (value) => taskSnapshotForWire(value, selected, capabilities),
-          });
-        }
-        if (controller.signal.aborted) throw new Error("Task watch preparation was cancelled");
-        return { subscription };
-      } catch {
-        subscription.dispose();
-        return { response: mcpErrorResponse(id, -32_603, "Task subscription could not be opened") };
-      } finally {
-        clearTimeout(deadline);
+      if (signal.aborted) close();
+      else signal.addEventListener("abort", close, { once: true });
+      if (typeof iterator.next !== "function") throw new TypeError("Task watch returned an invalid iterator");
+      return iterator;
+    },
+  );
+
+  /** Shares guarded provider operations between the wire adapters. */
+  const runtime: McpTaskRuntime = {
+    access: createTaskAccess,
+    operate,
+    /** Opens the observer before acknowledgment and retains it for delivery afterward. */
+    prepareWatch: invokeWatch === undefined ? undefined : async (taskId, base, capabilities) => {
+      const controller = new AbortController();
+      const signal = AbortSignal.any([base.signal, controller.signal]);
+      const clientCapabilities = immutableCapabilities(capabilities);
+      const outcome = await untilTaskWatchAbort(
+        invokeTask("subscriptions/listen", { taskId }, { ...base, signal }, clientCapabilities, invokeWatch),
+        signal,
+      );
+      if (outcome?.kind === "ok" && !signal.aborted) {
+        return { iterator: outcome.result as AsyncIterator<McpTask>, taskId, clientCapabilities, controller, signal };
       }
+
+      controller.abort();
+      if (outcome === undefined || base.signal.aborted || outcome.kind === "denied" ||
+        (outcome.kind === "error" && outcome.error instanceof McpTaskNotFoundError)) return undefined;
+      if (outcome.kind === "error" && outcome.error instanceof TaskInputCapabilityError) {
+        throw new MissingRequiredClientCapabilityError({ requiredCapabilities: outcome.error.required });
+      }
+      throw new ProtocolError(ProtocolErrorCode.InternalError, "Task watch could not be opened");
     },
     dispatch: async (
       request: McpRequest,
       base: InvocationBase<object>,
       serverInfo: McpServerInfo,
     ): Promise<McpTaskDispatchResult> => {
-      const operation = taskOperation(request.method);
-      if (operation === undefined) {
+      if (!isTaskMethod(request.method)) {
         throw new TypeError(`Unsupported MCP task method ${JSON.stringify(request.method)}`);
       }
       if (request.id === undefined) throw new TypeError("MCP task operations require a request ID");
@@ -436,124 +455,145 @@ export function createMcpTaskRuntime<Seed extends object>(
           outcome: taskUnsupportedOutcome(),
         };
       }
-      const taskId = request.params.taskId;
-      if (typeof taskId !== "string" || taskId.length === 0) {
-        return { response: mcpErrorResponse(request.id, -32_602, "Invalid taskId"), outcome: taskInvalidOutcome() };
-      }
-      const selected = routeForTaskId(routes, taskId);
-      if (selected === undefined) {
-        return { response: mcpErrorResponse(request.id, -32_602, "Unknown task ID"), outcome: taskInvalidOutcome() };
-      }
-      const invokeOperation = selected.route.invocations[operation];
-      const { _meta: _metaValue, ...params } = request.params;
-      const rawInputs = { ...params, taskId: selected.localTaskId };
-      const selectedBase =
-        selected.route.route.prepareBase?.(base as InvocationBase<Seed>) ?? (base as InvocationBase<Seed>);
-      const clientCapabilities = immutableCapabilities(request.meta?.clientCapabilities ?? {});
-      const invoke = (): Promise<InvocationOutcome<unknown>> =>
-        invokeOperation(rawInputs, selectedBase, clientCapabilities);
-      let outcome: InvocationOutcome<unknown>;
-      try {
-        outcome = selected.route.route.decorateInvoke === undefined
-          ? await invoke()
-          : await selected.route.route.decorateInvoke(request.method as TaskMethod, rawInputs, selectedBase, invoke);
-      } catch (error) {
-        outcome = { kind: "error", error, stdout: "", stderr: "" };
-      }
+      const result = await operate(request.method, request.params, base, request.meta?.clientCapabilities ?? {});
       return {
-        outcome,
-        response: encodeTaskOutcome(request.id, operation, outcome, serverInfo, selected, clientCapabilities),
+        outcome: result.outcome,
+        response: "error" in result
+          ? mcpErrorResponse(request.id, result.error.code, result.error.message, result.error.data)
+          : encodeMcpResult(request.id, { ...result.task }, serverInfo),
       };
     },
   };
   return Object.freeze(runtime);
 }
 
-/** One immutable compiled provider route. */
-interface CompiledTaskRoute<Seed extends object> {
-  /** Public prefix, including trailing `__`; empty for the parent provider. */
-  readonly prefix: string;
-  /** Original public provider route and policy. */
-  readonly route: McpTaskProviderRoute<Seed>;
-  /** Guarded operation invocations. */
-  readonly invocations: TaskInvocations<Seed>;
+/** A provider observer admitted before a listen acknowledgment. */
+interface PreparedTaskWatch {
+  /** Validated ID belonging to the caller. */
+  readonly taskId: string;
+  /** App's iterator over committed snapshots. */
+  readonly iterator: AsyncIterator<McpTask>;
+  /** Capabilities frozen for the lifetime of this watch. */
+  readonly clientCapabilities: Readonly<Record<string, unknown>>;
+  /** Stops observing this task when delivery ends or preparation fails. */
+  readonly controller: AbortController;
+  /** Cancels the provider observer when either delivery or the listen ends. */
+  readonly signal: AbortSignal;
 }
 
-/** Result of resolving one wire task ID to its owning provider. */
-interface SelectedTaskRoute<Seed extends object> {
-  /** Selected compiled route. */
-  readonly route: CompiledTaskRoute<Seed>;
-  /** App-owned task ID after removing the public mount prefix. */
-  readonly localTaskId: string;
+/** Allows SDK subscriptions to deliver task updates to the caller who requested them. */
+export function createMcpTaskListenExtension(
+  /** App-owned task provider and invocation policy. */
+  runtime: McpTaskRuntime,
+  /** Builds the invocation base from the SDK's verified listen request. */
+  getBase: (listen: ListenContext) => InvocationBase<object> | Promise<InvocationBase<object>>,
+): ListenExtension {
+  return {
+    name: MCP_TASKS_EXTENSION,
+    methods: ["notifications/tasks"],
+    /** Checks the task selector before opening any provider observers. */
+    validate(requested) {
+      const { taskIds } = requested;
+      if (taskIds !== undefined &&
+        (!Array.isArray(taskIds) || taskIds.some((id) => typeof id !== "string" || id.length === 0))) {
+        return "Invalid task IDs";
+      }
+    },
+    /** Admits only task IDs whose current snapshots and watches are available to this caller. */
+    async honor(requested, _serverCapabilities, listen) {
+      const taskIds = requested.taskIds as string[] | undefined;
+      if (taskIds === undefined || taskIds.length === 0) return undefined;
+      const meta = listen.request.params?._meta;
+      const capabilities = isRecord(meta) ? meta[CLIENT_CAPABILITIES_META_KEY] : undefined;
+      if (!isRecord(capabilities) || !hasTasksCapability(capabilities)) {
+        throw new MissingRequiredClientCapabilityError({
+          requiredCapabilities: { extensions: { [MCP_TASKS_EXTENSION]: {} } },
+        });
+      }
+      if (runtime.prepareWatch === undefined || listen.signal.aborted) return undefined;
+      const base = await getBase(listen);
+      const signal = base.signal === listen.signal ? listen.signal : AbortSignal.any([base.signal, listen.signal]);
+      const watches: PreparedTaskWatch[] = [];
+      /** Releases all acquired observers, including when a later task fails before acknowledgment. */
+      const dispose = (): void => {
+        for (const watch of watches) watch.controller.abort();
+      };
+      try {
+        for (const taskId of new Set(taskIds)) {
+          signal.throwIfAborted();
+          const watch = await runtime.prepareWatch(taskId, { ...base, signal }, capabilities);
+          if (watch !== undefined) watches.push(watch);
+        }
+        signal.throwIfAborted();
+        if (watches.length === 0) return undefined;
+        listen.onStart((send) => {
+          for (const watch of watches) void deliverTaskWatch(watch, send);
+          return dispose;
+        });
+        return { taskIds: watches.map(({ taskId }) => taskId) };
+      } catch (error) {
+        dispose();
+        throw error;
+      }
+    },
+    /** Filters task events against the IDs this listen actually admitted. */
+    accepts(honored, event) {
+      return event.method === "notifications/tasks" &&
+        Array.isArray(honored.taskIds) && honored.taskIds.includes(event.params?.taskId);
+    },
+  };
 }
 
-/** Builds one parent route plus every configured child provider route. */
-function createTaskRoutes<Seed extends object>(
-  options: McpTaskRuntimeOptions<Seed>,
-): readonly CompiledTaskRoute<Seed>[] {
-  const routes: CompiledTaskRoute<Seed>[] = [];
-  if (options.provider !== undefined) {
-    const route: McpTaskProviderRoute<Seed> = {
-      prefix: "",
-      provider: options.provider,
-      ...(options.guard === undefined ? {} : { guard: options.guard }),
-      ...(options.decorateInvoke === undefined ? {} : { decorateInvoke: options.decorateInvoke }),
-    };
-    routes.push({
-      prefix: "",
-      route,
-      invocations: createTaskInvocations(route.provider, route.guard),
-    });
-  }
-  for (const route of options.routes ?? []) {
-    const prefix = route.prefix.length === 0 ? "" : `${route.prefix.replace(/_+$/, "")}__`;
-    if (routes.some((candidate) => candidate.prefix === prefix)) {
-      throw new TypeError(`Duplicate MCP Tasks provider prefix ${JSON.stringify(prefix)}`);
+/** Gives cancellation a way to finish pre-ack startup while observing late provider failures. */
+function untilTaskWatchAbort<T>(
+  /** Pending guarded provider startup. */
+  pending: Promise<T>,
+  /** Listen and observer cancellation. */
+  signal: AbortSignal,
+): Promise<T | undefined> {
+  return new Promise((resolve, reject) => {
+    /** Stops waiting, leaving the provider free to finish its cleanup. */
+    const abort = (): void => resolve(undefined);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    void pending.then(
+      (outcome) => {
+        signal.removeEventListener("abort", abort);
+        resolve(outcome);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/** Delivers validated snapshots after acknowledgment and releases the observer when delivery ends. */
+async function deliverTaskWatch(
+  /** Observer prepared during subscription authorization. */
+  watch: PreparedTaskWatch,
+  /** Sends an event on this acknowledged SDK listen. */
+  send: (event: ExtensionServerEvent) => void,
+): Promise<void> {
+  const { taskId, clientCapabilities, controller, iterator, signal } = watch;
+  try {
+    while (!signal.aborted) {
+      const next = await iterator.next();
+      if (signal.aborted || next.done === true) return;
+      const snapshot = taskSnapshotForWire(next.value, taskId, clientCapabilities);
+      send({ kind: "extension", method: "notifications/tasks", params: { ...snapshot } });
     }
-    routes.push({
-      prefix,
-      route: { ...route, prefix },
-      invocations: createTaskInvocations(route.provider, route.guard),
-    });
+  } catch {
+    // The observer stops when the app or writer fails. No unvalidated payload goes on the wire.
+  } finally {
+    controller.abort();
   }
-  if (routes.length === 0) throw new TypeError("MCP Tasks runtime requires at least one provider");
-  return routes.sort((left, right) => right.prefix.length - left.prefix.length);
-}
-
-/** Selects the task provider owned by a composed MCP tool name. */
-function routeForTool<Seed extends object>(
-  routes: readonly CompiledTaskRoute<Seed>[],
-  toolName: string,
-  childToolRoutes: ReadonlyMap<string, string | undefined> | undefined,
-): CompiledTaskRoute<Seed> | undefined {
-  if (childToolRoutes?.has(toolName)) {
-    const prefix = childToolRoutes.get(toolName);
-    return prefix === undefined
-      ? undefined
-      : routes.find((route) => route.prefix === `${prefix}__`);
-  }
-  return routes.find((route) => route.prefix === "");
-}
-
-/** Selects and strips the deterministic provider prefix from a wire task ID. */
-function routeForTaskId<Seed extends object>(
-  routes: readonly CompiledTaskRoute<Seed>[],
-  taskId: string,
-): SelectedTaskRoute<Seed> | undefined {
-  for (const route of routes) {
-    if (route.prefix !== "" && taskId.startsWith(route.prefix)) {
-      const localTaskId = taskId.slice(route.prefix.length);
-      if (localTaskId.length === 0) return undefined;
-      return { route, localTaskId };
-    }
-  }
-  const root = routes.find((route) => route.prefix === "");
-  return root === undefined ? undefined : { route: root, localTaskId: taskId };
 }
 
 /** Returns a disabled task helper for local mirror calls that cannot negotiate task capability. */
 export function unavailableMcpTaskAccess(): McpTaskAccess {
-  return createTaskAccess(false, undefined, []);
+  return createTaskAccess(false);
 }
 
 /** True when a handler returned a task snapshot created by `mcp.tasks.reference`. */
@@ -568,15 +608,11 @@ export function encodeMcpTaskReference(
   serverInfo: McpServerInfo,
   access: McpTaskAccess,
 ): McpResultResponse {
-  if (!access.available || referenceOwner.get(reference) !== access) {
-    throw new TypeError("MCP task reference was not issued by this invocation");
-  }
   return {
     jsonrpc: "2.0",
     id,
     result: {
-      ...reference,
-      resultType: "task",
+      ...ownedTaskReference(reference, access),
       _meta: {
         "io.modelcontextprotocol/serverInfo": { name: serverInfo.name, version: serverInfo.version },
       },
@@ -584,18 +620,185 @@ export function encodeMcpTaskReference(
   };
 }
 
+/** Creates task helpers from the SDK's current request and configured app provider. */
+export function sdkMcpTaskAccess(
+  /** Compiled app task provider routing. */
+  runtime: McpTaskRuntime | undefined,
+  /** SDK context for the current tool request. */
+  context: ServerContext,
+): McpTaskAccess {
+  return runtime?.access(sdkSupportsTasks(context)) ?? unavailableMcpTaskAccess();
+}
+
+/** Checks the SDK request for the exact Tasks capability declaration. */
+export function sdkSupportsTasks(
+  /** Current SDK request whose envelope carries the client capabilities. */
+  context: ServerContext,
+): boolean {
+  const envelope: Readonly<Record<string, unknown>> | undefined = context.mcpReq.envelope;
+  return envelope?.[PROTOCOL_VERSION_META_KEY] === MCP_PROTOCOL_VERSION &&
+    hasTasksCapability(envelope[CLIENT_CAPABILITIES_META_KEY]);
+}
+
+/** Returns the committed handle to the SDK without creating another task. */
+export function sdkMcpTaskResult(
+  /** Task reference returned by the tool. */
+  reference: McpTaskReference,
+  /** Task helpers issued to the current tool invocation. */
+  access: McpTaskAccess,
+): TaskToolResult {
+  return { ...ownedTaskReference(reference, access), content: [] };
+}
+
+/** Removes the invocation brand after confirming the current call issued the reference. */
+function ownedTaskReference(
+  /** Task reference returned by the tool. */
+  reference: McpTaskReference,
+  /** Task helpers issued to the current tool invocation. */
+  access: McpTaskAccess,
+): McpTaskBase & { readonly resultType: "task" } {
+  if (!access.available || referenceOwner.get(reference) !== access) {
+    throw new TypeError("MCP task reference was not issued by this invocation");
+  }
+  const { [taskReference]: _brand, ...task } = reference;
+  return { ...task, resultType: "task" };
+}
+
+/** Supported polling operations exposed by the SDK Tasks extension. */
+const TASK_OPERATIONS = {
+  /** Reads the current committed snapshot. */
+  "tasks/get": "get",
+  /** Submits responses for pending input. */
+  "tasks/update": "update",
+  /** Acknowledges a cooperative cancellation request. */
+  "tasks/cancel": "cancel",
+} as const;
+
 /** Method names dispatched by the Tasks extension. */
-type TaskMethod = "tasks/get" | "tasks/update" | "tasks/cancel";
+type TaskMethod = keyof typeof TASK_OPERATIONS;
 
 /** Internal task operation name. */
-type TaskOperation = "get" | "update" | "cancel";
+type TaskOperation = (typeof TASK_OPERATIONS)[TaskMethod];
+
+/** Provider outcome and validated payload shared by both request adapters. */
+interface TaskOperationSuccess {
+  /** Invocation outcome for transport denial and lifecycle hooks. */
+  readonly outcome: InvocationOutcome<unknown>;
+  /** Validated snapshot for a successful poll. */
+  readonly task?: McpTask;
+}
+
+/** Provider outcome and safe protocol error shared by both request adapters. */
+interface TaskOperationFailure {
+  /** Invocation outcome for transport denial and lifecycle hooks. */
+  readonly outcome: InvocationOutcome<unknown>;
+  /** Protocol error without raw provider implementation details. */
+  readonly error: McpProtocolError;
+}
+
+/** Result of a guarded task follow-up before the transport serializes it. */
+type TaskOperationResult = TaskOperationSuccess | TaskOperationFailure;
+
+/** Request-owned provider context and optional framework cleanup. */
+interface TaskSdkInvocation {
+  /** Current caller's freshly created invocation base. */
+  readonly base: InvocationBase<object>;
+  /** Finishes framework controls scoped to this request. */
+  readonly finish?: () => void;
+}
+
+/**
+ * Shares request scope across SDK server instances. The store interface carries only a
+ * principal, so extension middleware binds the full context to the matching store call.
+ */
+const currentTaskRequest = new AsyncLocalStorage<ServerContext>();
+
+/** Adds the SDK's polling extension over an app-owned task runtime. */
+export function createMcpSdkTasksExtension(
+  /** App-owned provider callbacks and policy shared across server instances. */
+  runtime: McpTaskRuntime,
+  /** Builds an invocation base for the individual operation. */
+  createBase: (context: ServerContext) => TaskSdkInvocation | Promise<TaskSdkInvocation>,
+  /** Lets the transport apply its policy for guard denials. */
+  observeOutcome?: (outcome: InvocationOutcome<unknown>, context: ServerContext) => void,
+): ServerExtension {
+  /** Implements the SDK store boundary over the app's committed job state. */
+  const store: TaskStore = {
+    /** Tools commit their own jobs before returning a reference. */
+    async create() {
+      throw new ProtocolError(ProtocolErrorCode.InternalError, "MCP task creation is owned by the app");
+    },
+    /** Reads the app's committed snapshot using this poll's invocation context. */
+    async get(taskId) {
+      const task = await operate("tasks/get", { taskId });
+      // The app snapshot validator uses the extension's wire contract. The SDK
+      // declarations additionally require mutable arrays in tool result payloads.
+      return task as DetailedTask | undefined;
+    },
+    /** Forwards the SDK's unwrapped responses for the app's pending input. */
+    async update(taskId, inputResponses) {
+      await operate("tasks/update", { taskId, inputResponses });
+      return true;
+    },
+    /** Forwards cancellation to the app without tying job lifetime to the request. */
+    async cancel(taskId) {
+      await operate("tasks/cancel", { taskId });
+      return true;
+    },
+  };
+  const extension = new TasksExtension(store);
+  return {
+    id: extension.id,
+    /** Binds request scope around only the SDK's polling handlers. */
+    setup(context) {
+      extension.setup(context);
+      for (const method of Object.keys(TASK_OPERATIONS)) {
+        context.use(method, (request, requestContext, next) => {
+          if (requestContext.mcpReq.envelope !== undefined && !sdkSupportsTasks(requestContext)) {
+            throw new MissingRequiredClientCapabilityError({
+              requiredCapabilities: { extensions: { [MCP_TASKS_EXTENSION]: {} } },
+            });
+          }
+          return currentTaskRequest.run(requestContext, () => next(request, requestContext));
+        });
+      }
+    },
+  };
+
+  /** Calls the app provider and forwards only the framework's safe protocol errors. */
+  async function operate(
+    /** Method selected by the SDK's task handler. */
+    method: TaskMethod,
+    /** Exact parameters supplied to the store. */
+    params: Readonly<Record<string, unknown>>,
+  ): Promise<McpTask | undefined> {
+    const context = currentTaskRequest.getStore();
+    if (context === undefined || context.mcpReq.method !== method) {
+      throw new ProtocolError(ProtocolErrorCode.InternalError, "MCP task operation has no request context");
+    }
+    const envelope: Readonly<Record<string, unknown>> | undefined = context.mcpReq.envelope;
+    const capabilities = envelope?.[CLIENT_CAPABILITIES_META_KEY];
+    const invocation = await createBase(context);
+    try {
+      const result = await runtime.operate(method, params, invocation.base, isRecord(capabilities) ? capabilities : {});
+      observeOutcome?.(result.outcome, context);
+      if ("error" in result) {
+        const { code, message, data } = result.error;
+        throw new ProtocolError(code, message, data);
+      }
+      return result.task;
+    } finally {
+      invocation.finish?.();
+    }
+  }
+}
 
 /** Compiled request invocations shared by all requests for one task provider. */
 type TaskInvocations<Seed extends object> = Record<
   TaskOperation,
   (rawInputs: unknown, base: InvocationBase<Seed>, capabilities: Readonly<Record<string, unknown>>) =>
     Promise<InvocationOutcome<unknown>>
-> & { readonly watch?: TaskInvocations<Seed>["get"] };
+>;
 
 /** Creates strict request schemas and one guarded D2 invocation per task operation. */
 function createTaskInvocations<Seed extends object>(
@@ -612,14 +815,7 @@ function createTaskInvocations<Seed extends object>(
     get: taskInvocation(get, guard, (context) => provider.get(context)),
     update: taskInvocation(update, guard, (context) => provider.update(context)),
     cancel: taskInvocation(cancel, guard, (context) => provider.cancel(context)),
-    watch: provider.watch === undefined ? undefined : taskInvocation(get, guard, provider.watch.bind(provider)),
   };
-}
-
-/** Checks the eager provider watch result without advancing it before acknowledgment. */
-function isTaskIterable(value: unknown): value is AsyncIterable<McpTask> {
-  return typeof value === "object" && value !== null &&
-    Symbol.asyncIterator in value && typeof value[Symbol.asyncIterator] === "function";
 }
 
 /** Builds one strict task invocation whose handler receives provider-safe fields only. */
@@ -656,18 +852,14 @@ function taskInvocation<
 
 /** True for the official Tasks extension capability shape. */
 export function supportsTasks(request: McpRequest): boolean {
-  const extensions = request.meta?.clientCapabilities.extensions;
-  if (
-    !(
-    typeof extensions === "object" &&
-    extensions !== null &&
-      !Array.isArray(extensions)
-    )
-  ) {
-    return false;
-  }
-  const declared = (extensions as Record<string, unknown>)[MCP_TASKS_EXTENSION];
-  return typeof declared === "object" && declared !== null && !Array.isArray(declared) && Object.keys(declared).length === 0;
+  return hasTasksCapability(request.meta?.clientCapabilities);
+}
+
+/** Matches the extension's empty-object declaration in either request adapter. */
+function hasTasksCapability(capabilities: unknown): boolean {
+  if (!isRecord(capabilities) || !isRecord(capabilities.extensions)) return false;
+  const declared = capabilities.extensions[MCP_TASKS_EXTENSION];
+  return isRecord(declared) && Object.keys(declared).length === 0;
 }
 
 /** Encodes the current request's missing capability set. */
@@ -675,7 +867,13 @@ export function missingMcpCapabilities(
   id: McpRequestId,
   requiredCapabilities: Readonly<Record<string, unknown>> = { extensions: { [MCP_TASKS_EXTENSION]: {} } },
 ): McpErrorResponse {
-  return mcpErrorResponse(id, -32_021, "Missing required client capability", { requiredCapabilities });
+  const { code, message, data } = taskCapabilityError(requiredCapabilities);
+  return mcpErrorResponse(id, code, message, data);
+}
+
+/** Builds the missing-capability error used for Tasks and pending task inputs. */
+function taskCapabilityError(requiredCapabilities: Readonly<Record<string, unknown>>): McpProtocolError {
+  return { code: -32_021, message: "Missing required client capability", data: { requiredCapabilities } };
 }
 
 /** Copies and freezes JSON capabilities without exposing the decoded envelope to providers. */
@@ -726,30 +924,13 @@ function missingInputCapabilities(
 }
 
 /** Creates immutable, validated task helpers for one tool call. */
-function createTaskAccess<Seed extends object>(
-  available: boolean,
-  route: CompiledTaskRoute<Seed> | undefined,
-  routes: readonly CompiledTaskRoute<Seed>[],
-): McpTaskAccess {
+function createTaskAccess(available: boolean): McpTaskAccess {
   const access: McpTaskAccess = Object.freeze({
     available,
     reference: (task: McpTaskReferenceInput): McpTaskReference => {
       if (!available) throw new McpTasksRequiredError();
-      const validated = validateTaskBase(task);
-      const taskId = `${route?.prefix ?? ""}${validated.taskId}`;
-      const selected = routeForTaskId(routes, taskId);
-      if (
-        selected === undefined ||
-        selected.route !== route ||
-        selected.localTaskId !== validated.taskId
-      ) {
-        throw new TypeError(
-          `MCP task ID ${JSON.stringify(validated.taskId)} collides with a mounted child provider namespace`,
-        );
-      }
       const reference = Object.freeze({
-        ...validated,
-        taskId,
+        ...validateTaskBase(task),
         [taskReference]: true as const,
       });
       referenceOwner.set(reference, access);
@@ -759,47 +940,47 @@ function createTaskAccess<Seed extends object>(
   return access;
 }
 
-/** Converts one task method string into its runtime operation. */
-function taskOperation(method: string): TaskOperation | undefined {
-  if (method === "tasks/get") return "get";
-  if (method === "tasks/update") return "update";
-  if (method === "tasks/cancel") return "cancel";
-  return undefined;
+/** Tests whether the request selects a supported polling operation. */
+function isTaskMethod(method: string): method is TaskMethod {
+  return Object.hasOwn(TASK_OPERATIONS, method);
 }
 
-/** Encodes one task provider outcome as the protocol-specific response. */
-function encodeTaskOutcome<Seed extends object>(
-  id: McpRequestId,
+/** Validates provider output and prepares a payload or a safe protocol error. */
+function prepareTaskOutcome(
   operation: TaskOperation,
   outcome: InvocationOutcome<unknown>,
-  serverInfo: McpServerInfo,
-  selected: SelectedTaskRoute<Seed>,
+  taskId: string,
   capabilities: Readonly<Record<string, unknown>>,
-): McpErrorResponse | McpResultResponse {
+): TaskOperationResult {
   if (outcome.kind === "ok") {
     if (operation === "get") {
       try {
-        return encodeMcpResult(id, { ...taskSnapshotForWire(outcome.result, selected, capabilities) }, serverInfo);
+        return { outcome, task: taskSnapshotForWire(outcome.result, taskId, capabilities) };
       } catch (error) {
-        return error instanceof TaskInputCapabilityError
-          ? missingMcpCapabilities(id, error.required)
-          : mcpErrorResponse(id, -32_603, "Task provider returned an invalid snapshot");
+        return {
+          outcome,
+          error: error instanceof TaskInputCapabilityError
+            ? taskCapabilityError(error.required)
+            : { code: -32_603, message: "Task provider returned an invalid snapshot" },
+        };
       }
     }
 
-    return encodeMcpResult(id, {}, serverInfo);
+    return { outcome };
   }
-  if (outcome.kind === "invalid") return mcpErrorResponse(id, -32_602, "Invalid task operation params");
+  if (outcome.kind === "invalid") {
+    return { outcome, error: { code: -32_602, message: "Invalid task operation params" } };
+  }
   if (outcome.kind === "denied") {
-    return mcpErrorResponse(id, -32_003, outcome.denial.message, { code: outcome.denial.code });
+    return { outcome, error: { code: -32_003, message: outcome.denial.message, data: { code: outcome.denial.code } } };
   }
   if (outcome.error instanceof McpTaskNotFoundError) {
-    return mcpErrorResponse(id, -32_602, "Task not found");
+    return { outcome, error: { code: -32_602, message: "Task not found" } };
   }
-  return mcpErrorResponse(id, -32_603, "Task operation failed");
+  return { outcome, error: { code: -32_603, message: "Task operation failed" } };
 }
 
-/** Carries the exact missing capability details for a polling response. */
+/** Carries the exact missing capability details for a task snapshot. */
 class TaskInputCapabilityError extends Error {
   /** Capabilities required by the pending task input requests. */
   readonly required: Readonly<Record<string, unknown>>;
@@ -811,19 +992,19 @@ class TaskInputCapabilityError extends Error {
   }
 }
 
-/** Gives polling and subscriptions the same snapshot validation and public task identity. */
-function taskSnapshotForWire<Seed extends object>(
+/** Validates a polled or pushed snapshot and confirms its app-owned identity. */
+function taskSnapshotForWire(
   value: unknown,
-  selected: SelectedTaskRoute<Seed>,
+  taskId: string,
   capabilities: Readonly<Record<string, unknown>>,
 ): McpTask {
   const task = validateMcpTask(value);
-  if (task.taskId !== selected.localTaskId) throw new TypeError("Task provider returned an invalid snapshot");
+  if (task.taskId !== taskId) throw new TypeError("Task provider returned an invalid snapshot");
   if (task.status === "input_required") {
     const missing = missingInputCapabilities(task.inputRequests, capabilities);
     if (Object.keys(missing).length !== 0) throw new TaskInputCapabilityError(missing);
   }
-  return { ...task, taskId: `${selected.route.prefix}${task.taskId}` };
+  return task;
 }
 
 /** Validates and copies only the fields allowed on a creation handle. */
@@ -861,7 +1042,7 @@ function validateTaskBase(value: unknown): McpTaskBase {
   };
 }
 
-/** Validates and copies one detailed provider snapshot for polling. */
+/** Validates and copies one detailed provider snapshot for the wire. */
 function validateMcpTask(value: unknown): McpTask {
   if (!isRecord(value)) throw new TypeError("Task provider returned an invalid task");
   const common = validateTaskBase(value);

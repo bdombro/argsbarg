@@ -30,7 +30,7 @@ All REST operations are mounted under `/api`:
 | `/api/docs` | Swagger UI |
 | `/api/...` | Explicit registered routes |
 
-Launch with `myapp serve http` to start only REST. Bare `myapp serve` starts every configured REST, JSON-RPC, and MCP HTTP mount; `myapp serve http rpc` selects only the named HTTP mounts. Add `--host` or `--port` as needed.
+Launch with `myapp serve http` to start only REST. Bare `myapp serve` starts every configured HTTP mount, including MCP when the app sets `mcp.transport: "http"`. Use `myapp serve http rpc` to select REST and JSON-RPC. Add `--host` or `--port` for a TCP listener. See [MCP launch](mcp.md#launch) for the `/mcp` protocol and request headers.
 
 ### Listener settings
 
@@ -48,8 +48,9 @@ server: {
 ```
 
 Either key may be omitted, but at least one is required. `{ tcp: {} }` uses the
-TCP defaults. Legacy `http.host` and `http.port` do not apply to an explicit set;
-`--host` and `--port` override only an enabled TCP endpoint. You can also supply
+TCP defaults. When you set `server.listeners`, put TCP host and port settings in
+`server.listeners.tcp`. The `--host` and `--port` flags require a TCP endpoint.
+You can also supply
 a synchronous `listeners` callback to parse app-owned environment settings only
 when serving HTTP. CLI commands, local mirrors, and MCP stdio do not call it.
 
@@ -69,6 +70,8 @@ Set `http.allowedOrigins: "*"` in app configuration to explicitly skip the check
 Requests without `Origin` still go through normal admission. This policy also
 applies to preflight requests, and is separate from REST's CORS headers and auth.
 [MCP over HTTP](mcp.md#launch) uses the same setting under `mcp.http`.
+
+### Request and response formats
 
 Use `Content-Type: application/yaml` to send a YAML mapping, or `Accept: application/yaml` to get YAML for ordinary results and structured errors. The headers are independent. JSON stays the default response format; native `Response` values, including downloads and streams, keep their original body and media type. OpenAPI advertises JSON and YAML, but `/api/openapi.json` itself is always JSON.
 

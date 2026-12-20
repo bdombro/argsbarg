@@ -1,7 +1,7 @@
 ---
 id: example-api
 name: example-api
-description: Operates the example-api CLI (echo, render-json, status, workspaces :id delete, workspaces :id get, and 4 more). Use when the user mentions example-api, echo, render-json, status, or related tasks.
+description: Operates the example-api CLI and HTTP MCP server. Use for workspace CRUD, JSON and shape commands, workspace prompts and guides, or the MCP Tasks demo.
 enabled: true
 ---
 
@@ -26,6 +26,7 @@ example-api <subcommand> [options] [args]
 
 - **`example-api echo`** — Echo a message (MCP-friendly command).
 - **`example-api render-json`** — Echo a JSON message (schema-first JSON command demo).
+- **`example-api shape-area`** — Compute a circle or rectangle's area from JSON.
 - **`example-api status`** — Show app version.
 - **`example-api workspaces :id delete`** — Delete a workspace.
 - **`example-api workspaces :id get`** — Get one workspace.
@@ -38,10 +39,16 @@ example-api <subcommand> [options] [args]
 
 - Always run `example-api <subcommand> --help` instead of guessing options or reading large doc files.
 - Pass `--` before arguments that look like flags.
-- Pass `--yes` for non-interactive execution when confirmation is required.
 - Pass `--json` when machine-readable structured output is supported.
+
+## MCP over HTTP
+
+Run `example-api serve` and connect a client using MCP `2026-07-28` to `http://127.0.0.1:3000/mcp`. The same process shares the workspace database across REST and MCP. Run `example-api serve mcp` for MCP alone.
+
+Read `example-api://guide` for tool examples. Use a saved workspace ID with the `review_workspace` prompt and the `example-api://workspaces/{id}/guide` resource template.
+
+From a client that declares Tasks, call `taskProbe` with a `label`. Use the returned `taskId` with `tasks/get`, or send `subscriptions/listen` with `{ "notifications": { "taskIds": ["<taskId>"] } }` to receive `notifications/tasks` updates. Reuse the same `X-Example-Api-Caller` value on follow-up requests if you set it.
 
 ## Install location
 
-- **Agent plugin:** plugins built with `example-api mcp bundle` launch `serve mcp --stdio` and ship this skill.
-- **Manual:** copy or symlink `skills/example-api/` into your agent's skill directory (for example `~/.agents/skills/example-api/` or `~/.claude/skills/example-api/`).
+Copy or symlink `skills/example-api/` into your agent's skill directory.

@@ -117,6 +117,30 @@ class InvocationExit extends Error {
   }
 }
 
+/** Captures process output and guards process operations during one invocation stage. */
+export function runScopedInvocation<T>(
+  /** Credential source, surface and cancellation for the invocation. */
+  base: InvocationBase<object>,
+  /** Work along with a reader for the output captured so far. */
+  run: (output: () => { stdout: string; stderr: string }) => Promise<T>,
+  /** Whether to prevent process cwd changes while MCP calls overlap. */
+  forbidChdir = false,
+): Promise<T> {
+  const scope: InvocationScope = {
+    stdout: "",
+    stderr: "",
+    /** Captures the requested exit without terminating the process. */
+    exit: (code) => {
+      throw new InvocationExit(code);
+    },
+    forbidChdir,
+    closed: false,
+    metadata: { source: base.source, surface: base.surface },
+    signal: base.signal,
+  };
+  return runInInvocationScope(scope, () => run(() => ({ stdout: scope.stdout, stderr: scope.stderr })));
+}
+
 /** Creates the package-internal curried guard compiler fixed to validated input and transport-seed types. */
 export function compileGuardPlan<Input, Seed extends object>(): GuardCompiler<Input, Seed> {
   /** Compiles guard order into a runtime plan while retaining its opaque type at the call site. */
@@ -190,44 +214,39 @@ export async function invokeBound<
   declaration: BoundDeclaration<InputSchema, Result, Locals, Seed, Handler>;
   /** Raw values supplied by the native binder. */
   rawInputs: unknown;
+  /** Parsed values from an SDK that already validated the authored schema. */
+  parsedInputs?: { readonly value: z.output<InputSchema> };
   /** Per-call source, seed locals, cancellation, and surface. */
   base: InvocationBase<Seed>;
   /** Package-internal option preventing process cwd mutation in overlapping MCP calls. */
   forbidChdir?: boolean;
 }): Promise<InvocationOutcome<Result>> {
-  const scope: InvocationScope = {
-    stdout: "",
-    stderr: "",
-    exit: (code) => {
-      throw new InvocationExit(code);
-    },
-    forbidChdir: request.forbidChdir ?? false,
-    closed: false,
-    metadata: { source: request.base.source, surface: request.base.surface },
-    signal: request.base.signal,
-  };
-
-  /** Returns a copy of captured output at the current terminal checkpoint. */
-  const output = () => ({ stdout: scope.stdout, stderr: scope.stderr });
+  let output = () => ({ stdout: "", stderr: "" });
 
   /** Wraps non-validation failures without flattening their thrown values. */
   const failure = (error: unknown): InvocationOutcome<Result> => ({ kind: "error", error, ...output() });
 
   try {
-    return await runInInvocationScope(scope, async () => {
+    return await runScopedInvocation(request.base, async (captured) => {
+      output = captured;
+      /** Runs one set of guards and the handler on validated inputs. */
       const invokeOnce = async (): Promise<InvocationOutcome<Result>> => {
         try {
           request.base.signal.throwIfAborted();
-          const parsed = request.declaration.inputSchema.safeParse(request.rawInputs);
-          request.base.signal.throwIfAborted();
-          if (!parsed.success) {
-            return { kind: "invalid", error: parsed.error, ...output() };
+          let inputs: z.output<InputSchema>;
+          if (request.parsedInputs === undefined) {
+            const parsed = request.declaration.inputSchema.safeParse(request.rawInputs);
+            request.base.signal.throwIfAborted();
+            if (!parsed.success) return { kind: "invalid", error: parsed.error, ...output() };
+            inputs = parsed.data;
+          } else {
+            inputs = request.parsedInputs.value;
           }
 
           const locals = { ...request.base.locals } as Seed & Locals;
           const context = {
             ...request.base,
-            inputs: parsed.data,
+            inputs,
             locals,
           } as InvocationContext<z.output<InputSchema>, Locals>;
           const plan = runtimePlans.get(request.declaration.guardPlan);
@@ -255,7 +274,7 @@ export async function invokeBound<
         return runInvocationHookLifecycle(hooks, request.base, request.rawInputs, invokeOnce, output);
       }
       return invokeOnce();
-    });
+    }, request.forbidChdir);
   } catch (error) {
     return failure(error);
   }

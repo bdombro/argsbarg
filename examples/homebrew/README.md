@@ -2,7 +2,7 @@
 
 Argsbarg Homebrew CLI template (Bun-compiled binary, formula, tap).
 
-This is the minimal Homebrew path: `bun build --compile` produces one binary, a formula in this repo's tap installs it with shell completions, and `scripts/release.ts` publishes GitHub releases. For an npm/npx CLI, use the `cli` template instead.
+`bun build --compile` produces one binary. The formula installs it with shell completions, and `scripts/release.ts` publishes it to GitHub Releases.
 
 ## Installation
 
@@ -17,11 +17,12 @@ Homebrew installs shell completions (`generate_completions_from_executable`). Up
 
 - `example-homebrew echo` — Echo text back to stdout or inspect flags.
 - `example-homebrew status` — Show application version with optional `--json`.
-- Capabilities: `completion`, `version`, explicit HTTP/RPC, and MCP.
+- `example-homebrew serve` — Start the REST and JSON-RPC HTTP mounts.
+- `example-homebrew serve mcp --stdio` — Start the MCP stdio server. Use these launch arguments when configuring a client that speaks MCP `2026-07-28`.
 
 ## Development
 
-Requires [Homebrew](https://brew.sh), [just](https://just.systems), and [Bun](https://bun.sh):
+Development requires [Homebrew](https://brew.sh), [just](https://just.systems), and [Bun](https://bun.sh) 1.3 or later.
 
 ```bash
 brew install just bun
@@ -30,6 +31,6 @@ just test
 just install-local   # build, stage a dev formula, brew install
 ```
 
-`just release <major|minor|patch>` bumps the version, compiles, uploads the release zip, and updates `Formula/example-homebrew.rb`. It asks for confirmation; `--dry-run` prints the plan without changing anything.
+`just release <major|minor|patch>` bumps the version, compiles, uploads the release zip, and updates `Formula/example-homebrew.rb`. It asks for confirmation. Use `--dry-run` to print the plan without changing anything.
 
 The formula class, homepage, and tap come from `src/create-identity.ts` (`key`, `releaseRepo`) via `scripts/formula-shared.ts`; edit them there. See [docs/distribution.md](docs/distribution.md) for public vs private taps, local testing, and the release steps.

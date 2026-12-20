@@ -10,7 +10,6 @@ import {
   argsbarg,
   deny,
   type Locals,
-  type McpHttpMiddleware,
   method,
   route,
   tool,
@@ -51,21 +50,6 @@ function requireWorkspace<T>(value: T | undefined, id: string): T {
   if (value !== undefined) return value;
   throw new AppError(`Workspace not found: ${id}`, { code: "WORKSPACE_NOT_FOUND", httpStatus: 404 });
 }
-
-/** Establishes an HTTP caller before MCP discovery or tool dispatch. */
-const mcpHttpMiddleware: McpHttpMiddleware<Locals> = (_request, { headers }) => {
-  if (mcpToken === undefined) return { kind: "next", locals: { db } };
-  if (headers.get("Authorization") !== `Bearer ${mcpToken}`) {
-    return {
-      kind: "respond",
-      response: new Response(null, {
-        status: 401,
-        headers: { "WWW-Authenticate": "Bearer" },
-      }),
-    };
-  }
-  return { kind: "next", locals: { caller: "http", db } };
-};
 
 export const app = argsbarg({
   commands: [echoCommand, renderJsonCommand, statusCommand, workspacesCommand],
@@ -186,24 +170,14 @@ export const app = argsbarg({
       uri: guideUri,
       name: "Agent plugin guide",
       mimeType: "text/plain",
-      text: "Use echo to repeat one message. Use workspaces to list the saved workspaces.",
+      read: async () => "Use echo to repeat one message. Use workspaces to list the saved workspaces.",
     }],
     guard: (ctx) => {
       if (mcpToken === undefined) return allow();
-      if (ctx.source === "http") {
-        return ctx.locals.caller === "http"
-          ? allow()
-          : deny({
-              code: "AUTH_REQUIRED",
-              message: "A valid MCP bearer token is required.",
-              challenge: { scheme: "bearer" },
-            });
-      }
-      return ctx.env.get("EXAMPLE_AGENT_PLUGIN_TOKEN") === mcpToken
+      return ctx.source === "local" && ctx.env.get("EXAMPLE_AGENT_PLUGIN_TOKEN") === mcpToken
         ? allow({ caller: "local" })
         : deny({ code: "AUTH_REQUIRED", message: "A valid MCP token is required." });
     },
-    http: { middleware: mcpHttpMiddleware },
     mcpd: true,
     claudePlugin: true,
     cursorPlugin: true,
