@@ -7,51 +7,74 @@ _____ _______  ____  _____\_ |__ _____ _______  ____
      \/     /_____/     \/     \/     \/     \/____/
 ```
 
-[GitHub](https://github.com/bdombro/argsbarg) · [npm](https://www.npmjs.com/package/argsbarg) · MIT
+# Argsbarg
 
-Argsbarg lets you build a CLI, REST API, JSON-RPC server, or MCP server. Declare the operations each interface exposes and share handlers where they do the same work. One executable can serve all the interfaces you configure.
+Build MCP servers, CLIs, REST APIs, and JSON-RPC services in JavaScript or TypeScript. One app can offer all four. You choose which operations to expose on each interface and where to reuse the same code.
 
-Use Node 22.18.0 or later and Zod 4.
+Every MCP tool you define gets a local `mcp call` command. You can try it from your terminal before you connect an AI assistant or start a server.
 
-## Start
+[GitHub](https://github.com/bdombro/argsbarg) · [npm](https://www.npmjs.com/package/argsbarg) · [Upgrade to v10](#upgrade-to-v10) · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
+
+## Start with the CLI template
+
+Use Node.js 22.18.0 or later and Git. This creates a TypeScript app, installs dependencies, and makes a local Git commit. You can leave `your-org/my-app` as a placeholder for future releases.
 
 ```bash
-npm install argsbarg 'zod@^4'
+npx -y argsbarg@10 create my-app --template cli --key my-app \
+  --release-repo your-org/my-app --yes
+cd my-app
+node src/index.ts echo --message "Hello, world!"
 ```
 
-Save a standalone MCP server as `myapp.mjs`.
+You should see `Hello, world!`. The template also exposes `echo` as an MCP tool. Give it the same message as JSON.
+
+```bash
+printf '%s\n' '{"message":"Hello, world!"}' | node src/index.ts mcp call echo
+```
+
+Look for `"structuredContent":"Hello, world!"` in the reply. Open [`src/app.ts`](examples/cli/src/app.ts) to see how the app registers its commands, tools, routes, and methods.
+
+## Or, start from scratch
+
+To build an MCP server in one file, install Argsbarg and Zod 4 in a new or existing Node.js project.
+
+```bash
+npm install argsbarg@10 'zod@^4'
+```
+
+Save this as `myapp.mjs`. The Zod schema tells the client what to send and validates the input before your handler runs.
 
 ```javascript
 import { argsbarg, tool } from "argsbarg";
 import { z } from "zod";
 
+const greet = tool()({
+  name: "greet",
+  description: "Greet someone by name.",
+  inputSchema: z.strictObject({ name: z.string().min(1) }),
+  handler: ({ inputs }) => ({ message: `Hello ${inputs.name}` }),
+});
+
 await argsbarg({
-  commands: [],
-  description: "Greeting tools",
   key: "myapp",
-  mcp: {
-    tools: [
-      tool()({
-        name: "greet",
-        description: "Greet someone.",
-        inputSchema: z.strictObject({ name: z.string() }),
-        handler: ({ inputs }) => ({ message: `Hello ${inputs.name}` }),
-      }),
-    ],
-  },
+  description: "Greeting tools",
   version: "1.0.0",
+  commands: [],
+  mcp: { tools: [greet] },
 }).run();
 ```
 
-Try the tool locally first.
+Try `greet` from your terminal. Even with `commands: []`, you can call the tool directly.
 
 ```bash
 printf '%s\n' '{"name":"Ada"}' | node myapp.mjs mcp call greet
 ```
 
-The result includes `structuredContent: { "message": "Hello Ada" }`.
+The reply includes `"structuredContent": { "message": "Hello Ada" }`.
 
-In an MCP client that supports revision `2026-07-28`, register a local server with this launch command. Use the absolute path to the file so the client can start it from any directory.
+### Connect a client
+
+In an [MCP client](docs/mcp/harness/README.md) that supports revision `2026-07-28`, add a local server. Give the client the absolute path to your file so it can launch the server from any directory.
 
 ```json
 {
@@ -60,135 +83,54 @@ In an MCP client that supports revision `2026-07-28`, register a local server wi
 }
 ```
 
-## Multiple surfaces
+The client starts Node and talks to it over stdio. Ask your assistant to **use the `greet` tool to say hello to Ada**. To connect the CLI template instead, replace the file path with the absolute path to `my-app/src/index.ts` and try `echo`.
 
-This app exposes a greeting through the CLI, REST, JSON-RPC, and MCP over HTTP. Supply your own guard and token verification functions for your application's access policy.
+For [Streamable HTTP](docs/mcp.md#launch), change the example to `mcp: { transport: "http", tools: [greet] }`. Run `node myapp.mjs serve mcp` and connect to `http://127.0.0.1:3000/mcp`. Each app uses one MCP transport.
 
-```typescript
-import { argsbarg, command, method, route, tool } from "argsbarg";
-import { z } from "zod";
+## One app, four ways to call it
 
-const Input = z.strictObject({ name: z.string() });
-const app = argsbarg({
-  cli: {
-    guard: requireLocalCaller,
-  },
-  commands: [
-    command({
-      key: "greet",
-      description: "Greet someone.",
-      guard: "public",
-      inputSchema: Input,
-      kind: "document",
-      handler: ({ inputs }) => `hello ${inputs.name}`,
-    }),
-  ],
-  description: "Greeting tools.",
-  http: {
-    routes: [
-      route()({
-        id: "greet",
-        method: "POST",
-        path: "/greet",
-        description: "Greet someone.",
-        body: Input,
-        outputSchema: z.string(),
-        handler: ({ inputs }) => `hello ${inputs.name}`,
-      }),
-    ],
-  },
-  jsonRpc: {
-    methods: [
-      method()({
-        name: "greet",
-        description: "Greet someone.",
-        inputSchema: Input,
-        outputSchema: z.string(),
-        handler: ({ inputs }) => `hello ${inputs.name}`,
-      }),
-    ],
-  },
-  key: "hello",
-  mcp: {
-    transport: "http",
-    guard: requireMcpCaller,
-    http: {
-      middleware: async (_request, { headers }) => {
-        const token = headers.get("Authorization");
-        return token
-          ? { kind: "next", locals: { caller: await verifyToken(token) } }
-          : { kind: "respond", response: new Response(null, { status: 401 }) };
-      },
-    },
-    tools: [
-      tool()({
-        name: "greet",
-        description: "Greet someone.",
-        guard: requireGreetingScope,
-        inputSchema: Input,
-        outputSchema: z.string(),
-        handler: ({ inputs }) => `hello ${inputs.name}`,
-      }),
-    ],
-  },
-  version: "1.0.0",
-});
+The [CLI template](examples/cli/README.md) reports its version through four interfaces. Run these commands from `my-app` to try each one locally.
 
-await app.run();
-```
+| Interface | What you declare | Try it in the template |
+| --- | --- | --- |
+| CLI | [`command()`](docs/cli-program.md#cli) | `node src/index.ts status --json` |
+| MCP | [`tool()`](docs/mcp.md) | `node src/index.ts mcp call status` |
+| REST | [`route()`](docs/http-server.md) | `node src/index.ts api GET /api/status` |
+| JSON-RPC | [`method()`](examples/cli/src/app.ts) | `echo '{}' \| node src/index.ts rpc status` |
 
-Handlers receive `ctx.inputs`, `ctx.locals`, `ctx.signal`, `ctx.surface`, and exactly one credential source (`ctx.env` or `ctx.headers`). They return values or a native Web `Response`.
+Run `node src/index.ts serve` to start REST and JSON-RPC together. Open `http://127.0.0.1:3000/api/docs` to explore the REST routes. The CLI template uses stdio for MCP, so your MCP client starts it separately.
 
-```bash
-hello greet '{"name":"Ada"}'
-hello serve                  # all configured HTTP mounts
-hello serve http
-hello serve rpc
-hello serve mcp
-printf '%s\n' '{"name":"Ada"}' | hello api POST /api/greet
-printf '%s\n' '{"name":"Ada"}' | hello rpc greet
-printf '%s\n' '{"name":"Ada"}' | hello mcp call greet
-```
+If you want REST and MCP to share live data, try the [API template walkthrough](examples/api/README.md#use-rest-and-mcp-together). You create a workspace with `curl`, then ask an MCP tool to list it. Both calls reach the same running app and SQLite database.
 
-Bare `serve` starts every configured HTTP mount. Name a surface, such as `serve http`, to start only that mount. An app chooses one MCP transport. The default is stdio, launched with `serve mcp --stdio`. Set `mcp.transport: "http"` and run `serve mcp` to serve MCP at `/mcp`. Both use MCP `2026-07-28` and support [instructions and guides](docs/mcp.md#instructions-and-guides).
+## MCP prompts, resources, and tasks
 
-`api`, `rpc`, and `mcp call` execute locally and read an optional JSON document from stdin. Add `--yaml` for YAML input and structured output, or `--relay <url>` for one explicit request. A relay never falls back to local execution.
-
-## Composition and policy
-
-`cli.guard` protects user-authored commands. `mcp.guard` protects tool calls, prompt retrieval, resource reads, and Task operations. An operation `guard` adds to its surface default. Use `{ mode: "override", run }` to replace that default or `"public"` to remove it. Generated `api`, `rpc`, and `mcp call` commands apply the target surface's policy.
-
-For MCP over HTTP, `mcp.http.middleware` runs after the Origin check. Return `{ kind: "respond", response }` to end the request or `{ kind: "next", locals }` to pass verified caller information to the guards. For stdio and local `mcp call`, guards can use the local environment to verify the caller. [MCP request policy](docs/mcp.md#guards-and-caller-seeds)
-
-Use ordinary command groups to nest CLI commands. Multiple apps can share declarations and handlers.
-
-## Upgrade to v10
-
-- **MCP clients.** Use a client that supports the `2026-07-28` revision. HTTP requests include the protocol version and routing headers. [Transport setup](docs/mcp.md#launch)
-- **MCP server configuration.** Set `mcp.transport: "http"` for an HTTP app. Stdio remains the default. If you ship both, use an app declaration for each transport. [Transport setup](docs/mcp.md#launch)
-- **MCP resources.** Replace `text` with `read: async () => "Guide text"`. Use a `:param` segment in the URI when one reader serves multiple addresses. [Resource readers and prompts](docs/mcp.md#prompts-and-parameterized-resources)
-- **Keyed child apps.** Register operations directly on the app or use ordinary CLI groups. [Migrating keyed child apps](docs/use-cases/child-apps.md)
-- **Durable jobs.** Apps retain control of the job and its state. Add a `watch` callback to offer status updates over the app's selected transport. [Tasks and client support](docs/use-cases/tasks.md)
+- [**Prompts**](docs/mcp.md#prompts-and-parameterized-resources) save instructions you use often. A client with slash-command autocomplete can suggest `review_project`, show its description, ask for the project name, and insert your review instructions into the chat.
+- [**Resources**](docs/mcp.md#prompts-and-parameterized-resources) give live content a stable address. Register `project://workspace/:projectId/guide` once. When a client opens `project://workspace/docs/guide`, your `read` function loads the current guide for `docs`.
+- [**Tasks**](docs/use-cases/tasks.md) let a tool return a result immediately or give the client a task ID for a longer job, such as exporting a report. Your app runs the job. The client can subscribe to updates or reconnect later to fetch the report.
 
 ## Templates
 
-```bash
-npx argsbarg@latest create my-app
-npx argsbarg@latest create my-app --template api --key my-app --release-repo your-org/my-app --yes
-```
+Choose a template with the `--template` flag in the [quick start](#start-with-the-cli-template).
 
-The package includes `cli`, `api`, `agent-plugin`, and `homebrew` templates plus single-file examples.
+| Template | What you get |
+| --- | --- |
+| [`cli`](examples/cli/README.md) | A TypeScript CLI with flags, REST, JSON-RPC, and MCP over stdio |
+| [`api`](examples/api/README.md) | A SQLite workspace app with REST, JSON-RPC, and MCP over HTTP |
+| [`agent-plugin`](examples/agent-plugin/README.md) | A bundled MCP server, an agent skill, and plugin manifests for Claude Code and Cursor |
+| [`homebrew`](examples/homebrew/README.md) | A standalone binary built with Bun and a Homebrew formula |
 
-The package also ships two authoring skills. Use `argsbarg-bootstrap` to create an app and `argsbarg-upsert` to change or upgrade an existing app. All four templates include `argsbarg-upsert`.
+Use the shipped [bootstrap skill](skills/argsbarg-bootstrap/SKILL.md) to create an app or the [upsert skill](skills/argsbarg-upsert/SKILL.md) to change an existing app.
+
+## Upgrade to v10
+
+- Upgrade to Node.js 22.18.0 or later. For MCP, use a client that supports `2026-07-28`. Check the [required HTTP headers](docs/mcp.md#launch) if you send requests directly.
+- Set `mcp.transport` to `"http"` to serve MCP over HTTP. Stdio is the default. If you ship both, use a separate app declaration for each.
+- Replace `text: "Guide text"` with [`read: async () => "Guide text"`](docs/mcp.md#instructions-and-guides) on every MCP resource.
+- Replace [`children` mounts](docs/use-cases/child-apps.md) with CLI groups and register tools, routes, and methods directly on the app.
+- Before upgrading with jobs in progress, check that your app can still look up [task IDs issued by v9](docs/mcp.md#upgrade-to-v10).
 
 ## Documentation
 
-- [Authoring CLI, guards, and invocation](docs/cli-program.md)
-- [Zod schemas](docs/schemas.md)
-- [REST](docs/http-server.md)
-- [MCP](docs/mcp.md)
-- [Security](docs/security.md)
-- [Server logging](docs/logging.md)
-- [Use cases](docs/use-cases/README.md)
-- [Development](docs/developing.md)
-- [Design decisions](docs/decisions.md)
+- **Build an app** · [CLI commands](docs/cli-program.md) · [Zod schemas](docs/schemas.md) · [MCP](docs/mcp.md) · [REST](docs/http-server.md) · [Use cases](docs/use-cases/README.md)
+- **Run an app** · [Access rules and security](docs/security.md) · [Local calls and relays](docs/cli-program.md#local-mirrors-and-relays) · [Server logging](docs/logging.md)
+- **Work on Argsbarg** · [Development](docs/developing.md) · [Design decisions](docs/decisions.md)

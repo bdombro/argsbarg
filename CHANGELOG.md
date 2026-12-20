@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.0.1] - 2026-12-20
+
+### Changed
+
+- Lead the README with the CLI scaffold and a runnable MCP example, with links to working examples and the v10 upgrade checklist.
+
 ## [10.0.0] - 2026-12-20
 
 ### Added
@@ -1342,7 +1348,8 @@ const cli = { ... } satisfies CliProgram;  // or : CliProgram
 - Migrate schemas: rename every `children` property to **`commands`**; move positional definitions to **`CliPositional`** objects on `positionals` and strip `positional` / `argMin` / `argMax` from flag definitions under `options` (flags only carry `name`, `description`, `kind`, and optional `shortName`).
 - Imports: use `CliPositional` where needed; replace `CliOptionDef` with `CliOption` or `CliPositional` as appropriate.
 
-[Unreleased]: https://github.com/bdombro/argsbarg/compare/v10.0.0...HEAD
+[Unreleased]: https://github.com/bdombro/argsbarg/compare/v10.0.1...HEAD
+[10.0.1]: https://github.com/bdombro/argsbarg/releases/tag/v10.0.1
 [10.0.0]: https://github.com/bdombro/argsbarg/releases/tag/v10.0.0
 [9.3.0]: https://github.com/bdombro/argsbarg/releases/tag/v9.3.0
 [9.2.0]: https://github.com/bdombro/argsbarg/releases/tag/v9.2.0
